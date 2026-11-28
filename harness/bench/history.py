@@ -182,15 +182,21 @@ def build_history() -> dict[str, Any]:
             if series_points:
                 latest_by_workload.setdefault(workload, {})[metric] = series_points[-1]
 
-    wall_latest_values = [
-        latest_by_workload[w]["wall_ratio"]["value"]
-        for w in WORKLOADS
-        if w in latest_by_workload and "wall_ratio" in latest_by_workload[w]
-    ]
+    # The headline covers only workloads measured at the newest benchmarked
+    # commit, so a workload that left the bench set cannot hold the average
+    # at an old value.
+    latest_walls = [m["wall_ratio"] for m in latest_by_workload.values() if "wall_ratio" in m]
+    headline_commit = max(latest_walls, key=lambda p: p["ts"])["commit"] if latest_walls else ""
+    current = {
+        w: m
+        for w, m in latest_by_workload.items()
+        if "wall_ratio" in m and m["wall_ratio"]["commit"] == headline_commit
+    }
+    wall_latest_values = [current[w]["wall_ratio"]["value"] for w in WORKLOADS if w in current]
     rss_latest_values = [
-        latest_by_workload[w]["rss_ratio"]["value"]
+        current[w]["rss_ratio"]["value"]
         for w in WORKLOADS
-        if w in latest_by_workload and "rss_ratio" in latest_by_workload[w]
+        if w in current and "rss_ratio" in current[w] and current[w]["rss_ratio"]["commit"] == headline_commit
     ]
 
     def geomean(values: list[float]) -> float:
@@ -203,15 +209,17 @@ def build_history() -> dict[str, Any]:
         "wall_geomean": geomean(wall_latest_values),
         "rss_geomean": geomean(rss_latest_values),
         "best_workload": min(
-            ((w, latest_by_workload[w]["wall_ratio"]["value"]) for w in latest_by_workload if "wall_ratio" in latest_by_workload[w]),
+            ((w, m["wall_ratio"]["value"]) for w, m in current.items()),
             key=lambda kv: kv[1],
             default=("-", 0.0),
         ),
         "worst_workload": max(
-            ((w, latest_by_workload[w]["wall_ratio"]["value"]) for w in latest_by_workload if "wall_ratio" in latest_by_workload[w]),
+            ((w, m["wall_ratio"]["value"]) for w, m in current.items()),
             key=lambda kv: kv[1],
             default=("-", 0.0),
         ),
+        "commit": headline_commit,
+        "n_workloads": len(wall_latest_values),
         "n_commits": len(unique_commits),
         "n_points": len(points),
     }

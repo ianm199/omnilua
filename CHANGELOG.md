@@ -11,6 +11,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The release dashboard job regenerated `series.json`, the data behind the
 performance page, but never committed it, so the page stayed on June 2026
 numbers. The job now commits it with the other dashboard files.
+The headline figures now come from the same data and average only the
+workloads measured at the newest benchmarked commit. The old 1.37× also
+counted workloads the release bench no longer runs; on the same nine
+workloads it was 1.56× in June and is 1.38× at 0.7.6.
 
 ## [0.7.6] - 2026-11-28
 

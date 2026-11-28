@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>omniLua — performance</title>
-  <meta name="description" content="omniLua benchmarks vs reference C: about 1.37× wall-time geomean across the tracked workloads, faster than C on three of them. Memory safety costs almost nothing; the gap comes from value representation and dispatch.">
+  <meta name="description" content="omniLua benchmarks vs reference C: about 1.38× wall-time geomean across the tracked workloads, faster than C on two of them. Memory safety costs almost nothing; the gap comes from value representation and dispatch.">
   <meta property="og:title" content="omniLua — performance">
-  <meta property="og:description" content="omniLua benchmarks vs reference C: about 1.37× wall time, faster on three workloads, with memory safety costing almost nothing.">
+  <meta property="og:description" content="omniLua benchmarks vs reference C: about 1.38× wall time, faster on two workloads, with memory safety costing almost nothing.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ianm199.github.io/omnilua/performance.html">
   <meta property="og:image" content="https://ianm199.github.io/omnilua/assets/og.png">
@@ -35,15 +35,15 @@
   <main class="frame" id="top">
     <section class="hero" style="padding-bottom:36px">
       <h1 class="rise" style="font-size:clamp(40px,7vw,80px)">omniLua vs<br><em>reference&nbsp;C</em></h1>
-      <p class="sub rise d1">About 1.37× the wall-clock time of reference C across the tracked workloads (1.3× with PGO). Memory safety costs almost nothing — the gap is value representation and dispatch.</p>
+      <p class="sub rise d1">About <span class="live-wall">1.38</span>× the wall-clock time of reference C across the tracked workloads. Memory safety costs almost nothing — the gap is value representation and dispatch.</p>
     </section>
 
     <section style="padding-top:0;border-top:0">
       <div class="stats rise d2">
-        <div class="stat"><div class="s-num">1.37<span class="x">×</span></div><div class="s-lbl">wall-time geomean<br>tracked workloads, stock</div></div>
-        <div class="stat win"><div class="s-num">0.42<span class="x">×</span></div><div class="s-lbl">table_ops_long<br>2.4× faster than C</div></div>
+        <div class="stat"><div class="s-num"><span class="live-wall">1.38</span><span class="x">×</span></div><div class="s-lbl">wall-time geomean<br><span id="live-n">9</span> tracked workloads, stock</div></div>
+        <div class="stat win"><div class="s-num"><span id="live-best">0.47</span><span class="x">×</span></div><div class="s-lbl" id="live-best-lbl">table_ops_long<br>2.1× faster than C</div></div>
         <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety tax<br>bounds + RefCell guards</div></div>
-        <div class="stat"><div class="s-num">1.72<span class="x">×</span></div><div class="s-lbl">peak memory geomean<br>vs reference C</div></div>
+        <div class="stat"><div class="s-num"><span id="live-rss">1.77</span><span class="x">×</span></div><div class="s-lbl">peak memory geomean<br>vs reference C</div></div>
       </div>
     </section>
 
@@ -88,7 +88,7 @@
         <div class="chart-legend" id="rss-legend"></div>
       </div>
 
-      <p class="methodology">omniLua ÷ reference Lua&nbsp;5.4.7, best of interleaved runs per commit. Three workloads beat C (table-bulk); the slowest are GC- and call-heavy. Method: <code>docs/MEASUREMENT_PROTOCOL.md</code>.</p>
+      <p class="methodology">omniLua ÷ reference Lua&nbsp;5.4.7, best of interleaved runs per commit. Two workloads beat C (table-bulk); the slowest are GC- and call-heavy. Method: <code>docs/MEASUREMENT_PROTOCOL.md</code>.</p>
     </section>
 
     <section id="gap">
@@ -131,7 +131,7 @@
         <a href="https://www.npmjs.com/package/omnilua">npm ↗</a>
         <a href="https://docs.rs/omnilua">docs.rs ↗</a>
       </div>
-      <p class="fineprint">About 1.37× reference-C wall time across the tracked workloads (1.3× with PGO), tracked per commit.</p>
+      <p class="fineprint">About <span class="live-wall">1.38</span>× reference-C wall time across the tracked workloads, tracked per commit.</p>
       <p class="colophon">omniLua is a port of <a href="https://www.lua.org/">Lua</a>, created by Roberto Ierusalimschy, Luiz Henrique de Figueiredo, and Waldemar Celes at PUC-Rio. Lua and this port are both distributed under the MIT license. <em>Set in Fraunces, Spectral &amp; IBM&nbsp;Plex&nbsp;Mono.</em></p>
     </div>
   </footer>
@@ -331,9 +331,17 @@
       }
     }
 
+    /* Bars show only workloads measured at the headline commit, so a workload
+       that left the bench set does not appear with an old value. */
     function latestSnapshot() {
+      const at = DATA.headline && DATA.headline.commit;
       return DATA.wall_ids
-        .map(id => { const s = DATA.series[id]; return s && s.length ? [wlOf(id), s[s.length - 1].value] : null; })
+        .map(id => {
+          const s = DATA.series[id];
+          if (!s || !s.length) return null;
+          const last = s[s.length - 1];
+          return !at || last.commit === at ? [wlOf(id), last.value] : null;
+        })
         .filter(Boolean)
         .sort((a, b) => a[1] - b[1]);
     }
@@ -347,6 +355,30 @@
       renderBars(FALLBACK);
     }
 
+    /* Headline stats come from the same series.json as the charts; the
+       numbers in the markup are the last regenerated values, shown when the
+       fetch fails. */
+    function renderHeadline(h) {
+      if (!h || typeof h.wall_geomean !== "number") return;
+      const wall = h.wall_geomean.toFixed(2);
+      document.querySelectorAll(".live-wall").forEach(el => { el.textContent = wall; });
+      if (typeof h.n_workloads === "number") {
+        document.getElementById("live-n").textContent = h.n_workloads;
+      }
+      if (typeof h.rss_geomean === "number") {
+        document.getElementById("live-rss").textContent = h.rss_geomean.toFixed(2);
+      }
+      if (Array.isArray(h.best_workload) && typeof h.best_workload[1] === "number") {
+        const [name, ratio] = h.best_workload;
+        document.getElementById("live-best").textContent = ratio.toFixed(2);
+        const lbl = document.getElementById("live-best-lbl");
+        lbl.textContent = name;
+        lbl.appendChild(document.createElement("br"));
+        lbl.appendChild(document.createTextNode(
+          ratio < 1 ? `${(1 / ratio).toFixed(1)}× faster than C` : `${ratio.toFixed(1)}× C`));
+      }
+    }
+
     async function boot() {
       document.querySelectorAll('a[href^="http"]').forEach(a => { a.target = "_blank"; a.rel = "noopener"; });
       try {
@@ -355,8 +387,10 @@
         DATA = await resp.json();
         renderCharts();
         renderBars(latestSnapshot());
+        renderHeadline(DATA.headline);
         const wallSeries = DATA.series[DATA.wall_ids[0]];
-        document.getElementById("gen-stamp").textContent = wallSeries[wallSeries.length - 1].commit.slice(0, 7);
+        const stamp = (DATA.headline && DATA.headline.commit) || wallSeries[wallSeries.length - 1].commit;
+        document.getElementById("gen-stamp").textContent = stamp.slice(0, 7);
       } catch (e) {
         fallback(String(e && e.message ? e.message : e));
       }

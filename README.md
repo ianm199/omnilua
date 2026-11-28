@@ -106,7 +106,7 @@ as `inspect`, `dkjson`, and `argparse`. C rocks are not supported yet.
 ## Speed
 
 omniLua is an interpreter and runs at roughly 1.4× the time of reference C, or
-1.3× with PGO. It does not JIT-compile; if you need LuaJIT speed, use mlua.
+1.2× with PGO. It does not JIT-compile; if you need LuaJIT speed, use mlua.
 [Benchmarks are tracked per commit.](https://ianm199.github.io/omnilua/harness/bench/history/)
 
 ## License

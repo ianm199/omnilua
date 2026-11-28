@@ -565,6 +565,21 @@ search. Every `ipairs(t)` scanned the whole C-function registry, and
 `lua_geti` built a boxed key for `table_get_with_tm`. All of these now take
 direct paths.
 
+### binarytrees is a GC problem (2026-11-28, #347)
+
+binarytrees runs at 1.9x C's cycles and 1.8x its instructions on Zen 5, and
+about 38% of omnilua's instructions are garbage collection: roughly 1,500 per
+table allocated. C's whole marker is about 260M instructions on the same run.
+The marker deduplicates every reached object through an identity `HashSet`
+(`Marker::visited`), where C tests the colour bit. Every full cycle walks all
+headers to reset colours, where C flips the current white. Allocation and the
+young sweep cost about 630 and 360 instructions per table. Small-table probes
+show the per-table gap directly: `{left=i,right=i,value=i}` costs 1,038 cycles
+per iteration against C's 299, and C pays nothing for the second and third
+field. The interpreter loop and table code are a minor share. Split-loading
+the key in `new_key`, page faults, `NEWTABLE` sizing and the GC mode were all
+checked and ruled out.
+
 ## Mental Model
 
 **Decomposition (P2.1 rig, 2026-06-09, the most important measured fact in

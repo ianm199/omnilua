@@ -73,6 +73,14 @@ wall with Ir exactly flat. T2-B2 was a latency win: pingpong −32% wall, Ir
   force-invalidates and stamps `rs_bin_sha256` into the TSV), and a manual
   RSS A/B resolved a relative binary path inside the B worktree and measured
   B-vs-B. Absolute paths, distinct hashes printed, or the numbers are void.
+- **A headline compares like-for-like workload sets.** The site's 1.37×
+  (June) averaged tracked workloads that later left the release bench, and a
+  regenerated headline at 0.7.6 would have read 1.24×. On the nine workloads
+  still measured it was 1.56× in June and 1.38× at 0.7.6. `history.py` now
+  averages only workloads measured at the newest commit (#346).
+- **`compare_bins.sh`'s self-guard matches an agent's wrapper shell**, whose
+  command line contains the script name. Check `pgrep -af compare_bins` shows
+  nothing else, then set `BENCH_IGNORE_RUNNING=1`.
 - **The wasm gate is part of the ladder**: `cargo check -p lua-vm --target
   wasm32-unknown-unknown` before any PR — size/layout assertions are 64-bit
   claims unless gated (`#[cfg(target_pointer_width = "64")]`), and this broke
@@ -103,6 +111,43 @@ expected CPI-absorbed noise, and you confirm the absorption with a cold wall A/B
 Do not let the Ir arbiter kill a wall-flat, RSS-down size-class-crossing shrink.
 (Symmetric to the T5a rule above: Ir cannot bless a layout change on its own, and
 it cannot condemn one either — wall settles both directions.)
+
+## Hardware counters on Linux (Zen 5, added 2026-11-28)
+
+What the 0.7.3–0.7.6 store-forwarding, C-call and binarytrees passes learned
+with `perf` on a Ryzen 9 9950X:
+
+- **Build with line tables.** `CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+  cargo build --release` gives `perf report --sort sym,srcline` and
+  `perf annotate` without changing codegen.
+- **Counters.** `cycles:u`, `instructions:u` and `ls_bad_status2.stli_other:u`
+  (store-to-load forwarding failures; Intel's is `ld_blocks.store_forward`).
+  Run reference C in the same command loop and compare per-iteration numbers.
+- **Under load, trust counts, not time.** Instruction and failure counts held
+  steady at load averages of 20–60; cycles and wall did not. Take wall only
+  with load under ~4, and use `perf stat -r` minima for cycles.
+- **Sampled shares are time, not instructions.** Samples skid by tens of
+  instructions and pile onto the instruction after a long stall, even for
+  `instructions:u`. A function's sampled share therefore overstates the
+  instructions it retires. Exact per-function instructions need callgrind
+  (`instr-count.sh`); IBS would give precise addresses but needs
+  system-wide `perf` (`perf_event_paranoid` ≤ 0).
+- **Find stalls by width, then confirm by experiment.** Disassemble the hot
+  region and look for a wide load of a location just written with narrower
+  stores. On Zen 5 a 16-byte load from two 8-byte stores fails, and so does an
+  8-byte load from a 4-byte store; two 8-byte loads forward from one 16-byte
+  store. Then change one site and re-count; several obvious-looking sites
+  this month were wrong.
+- **Micro-probes beat profiles for attribution.** A 10M-iteration loop around
+  one construct, in variants (`f(t)` for several C functions; `{}`,
+  `{value=i}`, `{left=i,right=i,value=i}`), measured per iteration against C,
+  isolates a cost the profile smears. The probes used are kept under
+  `harness/bench/probes/` when they become regression rows.
+- **Small deltas in `vm::execute` are layout noise.** Unrelated edits move the
+  dispatch loop by about ±10 instructions per iteration. Per-call deltas
+  below that are not evidence. Forwarding-failure counts can be bimodal run to
+  run (method_calls read 3M or 15–18M on both binaries), so compare
+  distributions, not single runs.
 
 ## Tool index
 

@@ -2637,7 +2637,7 @@ impl LuaState {
     }
 
     /// Create a new empty table and register it with the GC.
-    #[inline]
+    #[inline(never)]
     pub fn new_table(&mut self) -> GcRef<LuaTable> {
         self.mark_gc_check_needed();
         match GcRef::try_new_on_init::<std::convert::Infallible>(&self.heap, |slot| {
@@ -2653,7 +2653,7 @@ impl LuaState {
     ///
     /// Allocates the GC box first and constructs the table directly into it so
     /// no intermediate stack copy or resize pass runs.
-    #[inline]
+    #[inline(never)]
     pub fn new_table_with_sizes(
         &mut self,
         array_size: u32,
@@ -3317,14 +3317,12 @@ impl LuaState {
     }
 
     /// Allocate a closed upvalue holding the given value.
-    #[inline]
     pub fn new_upval_closed(&mut self, v: LuaValue) -> GcRef<UpVal> {
         self.mark_gc_check_needed();
         GcRef::new_on(&self.heap, UpVal::closed(v))
     }
 
     /// Allocate an open upvalue referring to a thread's stack slot.
-    #[inline]
     pub fn new_upval_open(&mut self, thread_id: u64, level: StackIdx) -> GcRef<UpVal> {
         self.mark_gc_check_needed();
         self.legacy_open_upval_touched.set(true);

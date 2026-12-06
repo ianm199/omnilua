@@ -1567,43 +1567,6 @@ impl LuaTable {
         Ok(extra_bytes)
     }
 
-    /// Construct a fresh table with pre-sized array and hash parts, returning
-    /// the table and its allocated backing buffer byte count.
-    #[inline]
-    pub fn with_sizes(array_size: u32, hash_size: u32) -> Result<(Self, usize), LuaError> {
-        let array = if array_size == 0 {
-            Box::default()
-        } else {
-            vec![LuaValue::Nil; array_size as usize].into_boxed_slice()
-        };
-        let (node, lsizenode, lastfree) = if hash_size == 0 {
-            (Box::default(), 0u8, NO_LASTFREE)
-        } else {
-            let lsize = ceil_log2(hash_size);
-            if lsize as u32 > MAXHBITS || (1u32 << lsize) > MAXHSIZE {
-                return Err(LuaError::runtime(format_args!("table overflow")));
-            }
-            let actual_size = 1u32 << lsize;
-            let nodes: Vec<TableNode> = (0..actual_size).map(|_| TableNode::empty()).collect();
-            (nodes.into_boxed_slice(), lsize as u8, actual_size)
-        };
-        let extra_bytes = array.len() * std::mem::size_of::<LuaValue>()
-            + node.len() * std::mem::size_of::<TableNode>();
-        let table = LuaTable {
-            inner: RefCell::new(TableInner {
-                flags: TableFlags(0x7F),
-                lsizenode,
-                alimit: array_size,
-                array,
-                node,
-                lastfree,
-            }),
-            metatable: Cell::new(None),
-            weak_mode: Cell::new(0),
-        };
-        Ok((table, extra_bytes))
-    }
-
     /// Borrow inner storage for read access. Intended for advanced
     /// callers (e.g. the GC trace impl); prefer the typed methods.
     pub fn with_inner<R>(&self, f: impl FnOnce(&TableInner) -> R) -> R {

@@ -86,7 +86,7 @@ impl<T: Trace + 'static> GcRef<T> {
 
     /// Allocate directly on `heap` and initialize `T` in place inside the
     /// allocated GC box.
-    #[inline(always)]
+    #[inline]
     pub fn try_new_on_init<E>(
         heap: &lua_gc::Heap,
         init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,

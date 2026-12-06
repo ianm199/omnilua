@@ -69,6 +69,20 @@ impl<T: Trace + 'static> GcRef<T> {
         });
         GcRef(gc)
     }
+
+    /// Allocate directly on a caller-held [`lua_gc::Heap`], skipping the
+    /// thread-local heap stack lookup.
+    #[inline]
+    pub fn new_on(heap: &lua_gc::Heap, value: T) -> Self {
+        GcRef(heap.allocate(value))
+    }
+
+    /// Allocate directly on `heap` and charge `extra_bytes` of pre-allocated
+    /// owned buffers in one step.
+    #[inline]
+    pub fn new_on_with_extra(heap: &lua_gc::Heap, value: T, extra_bytes: usize) -> Self {
+        GcRef(heap.allocate_with_extra(value, extra_bytes))
+    }
 }
 
 impl<T: Trace + 'static> GcRef<T> {

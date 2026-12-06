@@ -1801,32 +1801,65 @@ impl Heap {
     /// it is trying to allocate. Re-entrant allocation from a destructor
     /// *during* the drain sees `tearing_down` set and is allowed through,
     /// because drain-until-stable frees whatever it allocates on a later pass.
+    #[cold]
+    #[inline(never)]
+    fn panic_closed(&self) -> ! {
+        panic!("allocation into a closed heap — a HeapGuard outlived close()");
+    }
+
     fn assert_open(&self) {
         if self.closed.get() && !self.tearing_down.get() {
-            panic!("allocation into a closed heap — a HeapGuard outlived close()");
+            self.panic_closed();
+        }
+    }
+
+    #[inline]
+    fn alloc_box_in_place<T>(header: GcHeader, value: T) -> NonNull<GcBox<T>> {
+        let layout = std::alloc::Layout::new::<GcBox<T>>();
+        // SAFETY: `GcBox<T>` is non-zero-sized because `GcHeader` is 16/24 bytes.
+        // We check for null allocation failure and initialize both fields in place
+        // on the global allocator so `Box::from_raw` can later drop and free it.
+        unsafe {
+            let raw = std::alloc::alloc(layout) as *mut GcBox<T>;
+            if raw.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            std::ptr::addr_of_mut!((*raw).header).write(header);
+            std::ptr::addr_of_mut!((*raw).value).write(value);
+            NonNull::new_unchecked(raw)
         }
     }
 
     /// Allocate a new `GcBox<T>` and prepend it to the allgc chain. While
     /// [`is_bootstrapping`](Self::is_bootstrapping) is true, delegates to
     /// [`allocate_uncollected`](Self::allocate_uncollected) instead.
+    #[inline]
     pub fn allocate<T: Trace + 'static>(&self, value: T) -> Gc<T> {
-        self.assert_open();
+        self.allocate_with_extra(value, 0)
+    }
+
+    /// Allocate a new `GcBox<T>` and charge `extra_bytes` of pre-allocated
+    /// owned buffers against the pacer in one step.
+    #[inline]
+    pub fn allocate_with_extra<T: Trace + 'static>(&self, value: T, extra_bytes: usize) -> Gc<T> {
+        if self.closed.get() && !self.tearing_down.get() {
+            self.panic_closed();
+        }
         if self.is_bootstrapping() {
             return self.allocate_uncollected(value);
         }
-        let size = std::mem::size_of::<GcBox<T>>();
-        let boxed = Box::new(GcBox {
-            header: GcHeader::new_white(
-                size,
-                self.current_white.get(),
-                HDR_COLLECTED | HDR_HEAP_OWNED,
-            ),
+        let size = std::mem::size_of::<GcBox<T>>().saturating_add(extra_bytes);
+        let head = self.head.get();
+        let ptr = Self::alloc_box_in_place(
+            GcHeader {
+                color: Cell::new(self.current_white.get()),
+                age: Cell::new(GcAge::New),
+                flags: Cell::new(HDR_COLLECTED | HDR_HEAP_OWNED),
+                size: Cell::new(size.min(u32::MAX as usize) as u32),
+                next: Cell::new(head),
+            },
             value,
-        });
-        boxed.header.next.set(self.head.get());
-        let raw: *mut GcBox<T> = Box::into_raw(boxed);
-        let ptr: NonNull<GcBox<T>> = NonNull::new(raw).expect("Box::into_raw is non-null");
+        );
         let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
         self.head.set(Some(dyn_ptr));
         self.bytes.set(self.bytes.get() + size);

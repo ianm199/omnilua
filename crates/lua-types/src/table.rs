@@ -190,6 +190,16 @@ fn lua_string_content_eq(a: &GcRef<LuaString>, b: &GcRef<LuaString>) -> bool {
     GcRef::ptr_eq(a, b) || (a.hash() == b.hash() && a.as_bytes() == b.as_bytes())
 }
 
+/// Outcome of [`LuaTable::try_raw_set_short_str`], telling the VM whether a
+/// new key was inserted (needing a key write barrier) and whether backing
+/// buffers resized (needing a pacer byte-delta adjustment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShortStrSetOutcome {
+    Updated,
+    InsertedNoResize,
+    InsertedResized(isize),
+}
+
 // ── TableSlotRef ───────────────────────────────────────────────────────────────
 
 /// Internal slot reference returned by the "get" family of functions.
@@ -1109,6 +1119,143 @@ impl TableInner {
     }
 
     #[inline(always)]
+    fn buffer_bytes(&self) -> usize {
+        self.array.len() * std::mem::size_of::<LuaValue>()
+            + self.node.len() * std::mem::size_of::<TableNode>()
+    }
+
+    /// Insert a short-string key that the caller already verified is absent
+    /// from the hash chain (e.g. after `try_update_short_str` returned `Err`).
+    fn insert_absent_short_str(
+        &mut self,
+        key: GcRef<LuaString>,
+        value: LuaValue,
+    ) -> Result<ShortStrSetOutcome, LuaError> {
+        debug_assert!(key.is_short());
+        if matches!(value, LuaValue::Nil) {
+            return Ok(ShortStrSetOutcome::Updated);
+        }
+        if self.array.len() + self.node.len() >= TOTAL_GROW_CAP {
+            return Err(LuaError::Memory);
+        }
+        if self.is_dummy() {
+            let before = self.buffer_bytes();
+            self.set_node_vector(DUMMY_TABLE_INIT_HASH_NODES)?;
+            let mp = self.hashpow2_idx(key.hash());
+            let slot = &mut self.node[mp];
+            slot.key = LuaValue::Str(key);
+            slot.dead = false;
+            slot.value = value;
+            let delta = self.buffer_bytes() as isize - before as isize;
+            return Ok(ShortStrSetOutcome::InsertedResized(delta));
+        }
+        let mp = self.hashpow2_idx(key.hash());
+        if matches!(self.node[mp].value, LuaValue::Nil) {
+            let slot = &mut self.node[mp];
+            slot.key = LuaValue::Str(key);
+            slot.dead = false;
+            slot.value = value;
+            return Ok(ShortStrSetOutcome::InsertedNoResize);
+        }
+        let f = match self.get_free_pos() {
+            Some(idx) => idx,
+            None => return self.rehash_and_set_short_str(key, value),
+        };
+        let othern = self.main_position_from_node(mp);
+        if othern != mp {
+            let mut prev = othern;
+            let mut steps = 0usize;
+            while (prev as isize + self.node[prev].next as isize) as usize != mp {
+                steps += 1;
+                if steps > self.node.len() {
+                    panic!(
+                        "table hash chain invariant broken: node {} unreachable from main position {} \
+                         ({} nodes; usually a missing GC key barrier — see ltable.c:717 parity note)",
+                        mp,
+                        othern,
+                        self.node.len()
+                    );
+                }
+                prev = (prev as isize + self.node[prev].next as isize) as usize;
+            }
+            self.node[prev].next = (f as isize - prev as isize) as i32;
+            let mp_key = self.node[mp].key_value();
+            let mp_val = self.node[mp].value.load();
+            let mp_next = self.node[mp].next;
+            self.node[f].key = mp_key;
+            self.node[f].dead = false;
+            self.node[f].value = mp_val;
+            if mp_next != 0 {
+                self.node[f].next = mp_next + (mp as isize - f as isize) as i32;
+                self.node[mp].next = 0;
+            } else {
+                self.node[f].next = 0;
+            }
+            let slot = &mut self.node[mp];
+            slot.key = LuaValue::Str(key);
+            slot.dead = false;
+            slot.value = value;
+        } else {
+            if self.node[mp].next != 0 {
+                let target = (mp as isize + self.node[mp].next as isize) as usize;
+                self.node[f].next = (target as isize - f as isize) as i32;
+            } else {
+                debug_assert!(self.node[f].next == 0);
+            }
+            self.node[mp].next = (f as isize - mp as isize) as i32;
+            let slot = &mut self.node[f];
+            slot.key = LuaValue::Str(key);
+            slot.dead = false;
+            debug_assert!(matches!(slot.value, LuaValue::Nil));
+            slot.value = value;
+        }
+        Ok(ShortStrSetOutcome::InsertedNoResize)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rehash_and_set_short_str(
+        &mut self,
+        key: GcRef<LuaString>,
+        value: LuaValue,
+    ) -> Result<ShortStrSetOutcome, LuaError> {
+        let before = self.buffer_bytes();
+        let k = LuaValue::Str(key);
+        self.rehash(&k)?;
+        self.set(&k, value)?;
+        let delta = self.buffer_bytes() as isize - before as isize;
+        Ok(if delta == 0 {
+            ShortStrSetOutcome::InsertedNoResize
+        } else {
+            ShortStrSetOutcome::InsertedResized(delta)
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_short_str_cold(
+        &mut self,
+        key: GcRef<LuaString>,
+        value: LuaValue,
+    ) -> Result<ShortStrSetOutcome, LuaError> {
+        let k = LuaValue::Str(key);
+        let absent = matches!(self.get_slot(&k), TableSlotRef::Absent);
+        if absent && self.array.len() + self.node.len() >= TOTAL_GROW_CAP {
+            return Err(LuaError::Memory);
+        }
+        let before = self.buffer_bytes();
+        self.set(&k, value)?;
+        let delta = self.buffer_bytes() as isize - before as isize;
+        if !absent {
+            Ok(ShortStrSetOutcome::Updated)
+        } else if delta == 0 {
+            Ok(ShortStrSetOutcome::InsertedNoResize)
+        } else {
+            Ok(ShortStrSetOutcome::InsertedResized(delta))
+        }
+    }
+
+    #[inline(always)]
     fn try_update_short_str(
         &mut self,
         key: &GcRef<LuaString>,
@@ -1708,6 +1855,22 @@ impl LuaTable {
         }
         let mut inner = self.inner.borrow_mut();
         inner.try_update_short_str(k, v)
+    }
+
+    /// Insert a string key that `try_update_short_str` already verified absent
+    /// (for short strings), or fall back to full set for long strings.
+    #[inline(never)]
+    pub fn try_insert_absent_short_str(
+        &self,
+        k: GcRef<LuaString>,
+        v: LuaValue,
+    ) -> Result<ShortStrSetOutcome, LuaError> {
+        let mut inner = self.inner.borrow_mut();
+        if k.is_short() {
+            inner.insert_absent_short_str(k, v)
+        } else {
+            inner.set_short_str_cold(k, v)
+        }
     }
 
     /// Update an existing integer slot without buffer accounting. This covers

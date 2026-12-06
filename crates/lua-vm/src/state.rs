@@ -1055,15 +1055,7 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     ) -> Result<(), LuaError> {
         match (**self).try_update_short_str(&k, v) {
             Ok(()) => Ok(()),
-            Err(v) => {
-                state.gc_table_barrier_back(self, &LuaValue::Str(k));
-                let before = (**self).buffer_bytes();
-                let result = (**self).try_raw_set(LuaValue::Str(k), v);
-                if result.is_ok() {
-                    account_table_buffer_delta(self, before);
-                }
-                result
-            }
+            Err(v) => raw_set_short_str_absent(self, state, k, v),
         }
     }
     fn invalidate_tm_cache(&self) {}
@@ -1079,6 +1071,27 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     }
     fn next(&self, k: LuaValue) -> Result<Option<(LuaValue, LuaValue)>, LuaError> {
         (**self).try_next_pair(&k)
+    }
+}
+
+#[inline(never)]
+fn raw_set_short_str_absent(
+    t: &GcRef<LuaTable>,
+    state: &mut LuaState,
+    k: GcRef<LuaString>,
+    v: LuaValue,
+) -> Result<(), LuaError> {
+    match (**t).try_insert_absent_short_str(k, v)? {
+        lua_types::table::ShortStrSetOutcome::Updated => Ok(()),
+        lua_types::table::ShortStrSetOutcome::InsertedNoResize => {
+            state.gc_table_barrier_back(t, &LuaValue::Str(k));
+            Ok(())
+        }
+        lua_types::table::ShortStrSetOutcome::InsertedResized(delta) => {
+            state.gc_table_barrier_back(t, &LuaValue::Str(k));
+            t.0.account_buffer(&state.heap, delta);
+            Ok(())
+        }
     }
 }
 

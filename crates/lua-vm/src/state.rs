@@ -4919,7 +4919,7 @@ impl<'a> GcHandle<'a> {
         } else {
             {
                 let mut g = self._state.global_mut();
-                g.heap.reset_all_ages();
+                g.heap.clear_generation_cursors();
                 g.finalizers.reset_generation_boundaries();
             }
             let total = self._state.global().total_bytes();
@@ -5193,26 +5193,34 @@ impl<'a> GcHandle<'a> {
         let alive_closure_env_ids = alive_closure_env_ids.into_inner();
         let dead_interned = dead_interned.into_inner();
         let mut g = state_ref.global.borrow_mut();
-        remove_dead_interned_strings(&mut *g, dead_interned);
-        g.weak_tables_registry.retain_identities(&alive_set);
-        let main_thread_id = g.main_thread_id;
-        g.threads.retain(|id, _| alive_thread_ids.contains(id));
-        g.cross_thread_upvals
-            .retain(|(id, _), _| *id == main_thread_id || alive_thread_ids.contains(id));
-        // Lua 5.1 side maps (empty on 5.2–5.5): drop a coroutine's per-thread
-        // global table once the coroutine is gone, and a closure's stored
-        // environment once that closure is no longer visited.
-        g.thread_globals
-            .retain(|id, _| alive_thread_ids.contains(id));
-        g.closure_envs
-            .retain(|id, _| alive_closure_env_ids.contains(id));
-        // Move newly-unreachable finalizables from `pending_finalizers` to
-        // `to_be_finalized`. The latter is rooted by `GlobalState::trace`,
-        // so these tables remain alive until their `__gc` runs.
-        let promoted = g.finalizers.promote_pending_to_finalized(promote);
-        for object in &promoted {
-            if let Some(ptr) = object.heap_ptr() {
-                g.heap.move_finobj_to_tobefnz(ptr);
+        if !dead_interned.is_empty() {
+            remove_dead_interned_strings(&mut *g, dead_interned);
+        }
+        if weak_table_capacity > 0 {
+            g.weak_tables_registry.retain_identities(&alive_set);
+        }
+        if !g.threads.is_empty() {
+            let main_thread_id = g.main_thread_id;
+            g.threads.retain(|id, _| alive_thread_ids.contains(id));
+            if !g.cross_thread_upvals.is_empty() {
+                g.cross_thread_upvals
+                    .retain(|(id, _), _| *id == main_thread_id || alive_thread_ids.contains(id));
+            }
+            if !g.thread_globals.is_empty() {
+                g.thread_globals
+                    .retain(|id, _| alive_thread_ids.contains(id));
+            }
+        }
+        if !g.closure_envs.is_empty() {
+            g.closure_envs
+                .retain(|id, _| alive_closure_env_ids.contains(id));
+        }
+        if !promote.is_empty() {
+            let promoted = g.finalizers.promote_pending_to_finalized(promote);
+            for object in &promoted {
+                if let Some(ptr) = object.heap_ptr() {
+                    g.heap.move_finobj_to_tobefnz(ptr);
+                }
             }
         }
         if matches!(mode, HeapCollectMode::Minor) {

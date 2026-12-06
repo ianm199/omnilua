@@ -440,6 +440,10 @@ impl<T: WeakEntry> WeakRegistry<T> {
 
     pub fn live_snapshot_by_kind(&mut self) -> WeakRegistrySnapshot<T::Strong> {
         let tracked_before = self.len();
+        if tracked_before == 0 {
+            self.last_stats = WeakRegistryStats::default();
+            return WeakRegistrySnapshot::default();
+        }
         let weak_values_capacity = self.weak_values.len();
         let ephemeron_capacity = self.ephemeron.len();
         let all_weak_capacity = self.all_weak.len();
@@ -2052,7 +2056,7 @@ impl Heap {
         }
     }
 
-    fn clear_generation_cursors(&self) {
+    pub fn clear_generation_cursors(&self) {
         self.survival.set(None);
         self.old1.set(None);
         self.reallyold.set(None);

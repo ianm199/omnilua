@@ -1829,7 +1829,13 @@ pub struct GlobalState {
     /// have an `_ENV` upvalue never appears here — its environment is that
     /// upvalue's closed value. Empty (and never read) on 5.2–5.5. Traced as a
     /// root and pruned of dead-closure entries after each collection.
-    pub closure_envs: std::collections::HashMap<usize, LuaValue>,
+    pub closure_envs: std::collections::HashMap<
+        usize,
+        (
+            lua_types::gc::GcWeak<lua_types::closure::LuaLClosure>,
+            LuaValue,
+        ),
+    >,
 
     pub memerrmsg: GcRef<LuaString>,
 
@@ -4739,7 +4745,7 @@ fn close_open_upvalues_for_unreachable_threads(global: &GlobalState, marker: &mu
             continue;
         };
         for uv in thread.openupval.iter() {
-            if !marker.is_visited(uv.identity()) {
+            if !marker.is_marked_or_old(uv.0) {
                 continue;
             }
             let Some((thread_id, idx)) = uv.try_open_payload() else {
@@ -4772,9 +4778,8 @@ fn record_dead_interned_strings(
 ) {
     let mut dead = dead_pairs.borrow_mut();
     for s in global.interned_lt.iter() {
-        let id = s.identity();
-        if !marker.is_visited(id) {
-            dead.push((s.hash(), id));
+        if !marker.is_marked_or_old(s.0) {
+            dead.push((s.hash(), s.identity()));
         }
     }
 }
@@ -5156,11 +5161,13 @@ impl<'a> GcHandle<'a> {
                         }
                     }
                 }
-                {
+                if !global.closure_envs.is_empty() {
                     let mut alive = alive_closure_env_ids.borrow_mut();
-                    for id in global.closure_envs.keys() {
-                        if marker.is_visited(*id) {
-                            alive.insert(*id);
+                    for (id, (owner, _)) in global.closure_envs.iter() {
+                        if let Some(cl) = owner.upgrade() {
+                            if marker.is_marked_or_old(cl.0) {
+                                alive.insert(*id);
+                            }
                         }
                     }
                 }
@@ -5371,8 +5378,7 @@ impl<'a> GcHandle<'a> {
                 loop {
                     let visited_before = marker.visited_count();
                     for t in &weak_tables_snapshot.ephemeron {
-                        let t_id = t.identity();
-                        if !marker.is_visited(t_id) {
+                        if !marker.is_marked(t.0) {
                             continue;
                         }
                         if legacy_weak_key_values {
@@ -5382,7 +5388,9 @@ impl<'a> GcHandle<'a> {
                                 v.trace(marker);
                             }
                         } else {
-                            let to_mark = t.ephemeron_values_to_mark(&|id| marker.is_visited(id));
+                            let to_mark = t.ephemeron_values_to_mark_with_value(&|v| {
+                                lua_value_marked_or_old(marker, v)
+                            });
                             for v in &to_mark {
                                 v.trace(marker);
                             }
@@ -5410,9 +5418,11 @@ impl<'a> GcHandle<'a> {
                     .iter()
                     .chain(weak_tables_snapshot.all_weak.iter())
                 {
-                    let to_mark =
-                        t.prune_weak_dead_with(&|_| true, &|id| marker.is_visited(id));
-                    if marker.is_visited(t.identity()) {
+                    let to_mark = t.prune_weak_dead_with_value(
+                        &|_| true,
+                        &|v| lua_value_marked_or_old(marker, v),
+                    );
+                    if marker.is_marked(t.0) {
                         for v in &to_mark {
                             v.trace(marker);
                         }
@@ -5420,7 +5430,7 @@ impl<'a> GcHandle<'a> {
                 }
                 marker.drain_gray_queue();
                 for pf in &pending_snapshot {
-                    if !marker.is_visited(pf.identity()) {
+                    if !finalizer_marked_or_old(marker, pf) {
                         pf.mark(marker);
                         newly_unreachable.borrow_mut().push(pf.clone());
                     }
@@ -5429,8 +5439,7 @@ impl<'a> GcHandle<'a> {
                 loop {
                     let visited_before = marker.visited_count();
                     for t in &weak_tables_snapshot.ephemeron {
-                        let t_id = t.identity();
-                        if !marker.is_visited(t_id) {
+                        if !marker.is_marked(t.0) {
                             continue;
                         }
                         if legacy_weak_key_values {
@@ -5440,7 +5449,9 @@ impl<'a> GcHandle<'a> {
                                 v.trace(marker);
                             }
                         } else {
-                            let to_mark = t.ephemeron_values_to_mark(&|id| marker.is_visited(id));
+                            let to_mark = t.ephemeron_values_to_mark_with_value(&|v| {
+                                lua_value_marked_or_old(marker, v)
+                            });
                             for v in &to_mark {
                                 v.trace(marker);
                             }
@@ -5462,17 +5473,19 @@ impl<'a> GcHandle<'a> {
                     .iter()
                     .chain(weak_tables_snapshot.all_weak.iter())
                 {
-                    if !marker.is_visited(t.identity()) {
+                    if !marker.is_marked(t.0) {
                         continue;
                     }
-                    let to_mark =
-                        t.prune_weak_dead_with(&|id| marker.is_visited(id), &|_| true);
+                    let to_mark = t.prune_weak_dead_with_value(
+                        &|v| lua_value_marked_or_old(marker, v),
+                        &|_| true,
+                    );
                     for v in &to_mark {
                         v.trace(marker);
                     }
                 }
                 for t in weak_snapshot_tables(&weak_tables_snapshot) {
-                    if marker.is_visited(t.identity()) {
+                    if marker.is_marked(t.0) {
                         alive_ids.borrow_mut().insert(t.identity());
                     }
                 }
@@ -5485,11 +5498,13 @@ impl<'a> GcHandle<'a> {
                         }
                     }
                 }
-                {
+                if !global.closure_envs.is_empty() {
                     let mut alive = alive_closure_env_ids.borrow_mut();
-                    for id in global.closure_envs.keys() {
-                        if marker.is_visited(*id) {
-                            alive.insert(*id);
+                    for (id, (owner, _)) in global.closure_envs.iter() {
+                        if let Some(cl) = owner.upgrade() {
+                            if marker.is_marked_or_old(cl.0) {
+                                alive.insert(*id);
+                            }
                         }
                     }
                 }

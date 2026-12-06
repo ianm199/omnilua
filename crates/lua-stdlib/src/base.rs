@@ -835,7 +835,7 @@ fn fenv_read(state: &LuaState, func: &LuaValue) -> LuaValue {
         if let Some(idx) = fenv_env_upval_index(lcl) {
             return state.upvalue_get(lcl, idx);
         }
-        if let Some(env) = state.global().closure_envs.get(&lcl.identity()) {
+        if let Some((_, env)) = state.global().closure_envs.get(&lcl.identity()) {
             return env.clone();
         }
     }
@@ -855,10 +855,11 @@ fn fenv_set_closure_env(
     lcl: &lua_types::gc::GcRef<lua_types::closure::LuaLClosure>,
     new_env: LuaValue,
 ) {
+    let weak = lcl.downgrade();
     state
         .global_mut()
         .closure_envs
-        .insert(lcl.identity(), new_env);
+        .insert(lcl.identity(), (weak, new_env));
 }
 
 /// `getfenv([f])` — Lua 5.1 only.

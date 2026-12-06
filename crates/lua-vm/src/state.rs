@@ -1081,7 +1081,7 @@ fn raw_set_short_str_absent(
     k: GcRef<LuaString>,
     v: LuaValue,
 ) -> Result<(), LuaError> {
-    match (**t).try_insert_absent_short_str(k, v)? {
+    match (**t).try_insert_absent_short_str(k, &v)? {
         lua_types::table::ShortStrSetOutcome::Updated => Ok(()),
         lua_types::table::ShortStrSetOutcome::InsertedNoResize => {
             state.gc_table_barrier_back(t, &LuaValue::Str(k));

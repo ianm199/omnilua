@@ -1129,7 +1129,7 @@ impl TableInner {
     fn insert_absent_short_str(
         &mut self,
         key: GcRef<LuaString>,
-        value: LuaValue,
+        value: &LuaValue,
     ) -> Result<ShortStrSetOutcome, LuaError> {
         debug_assert!(key.is_short());
         if matches!(value, LuaValue::Nil) {
@@ -1145,7 +1145,7 @@ impl TableInner {
             let slot = &mut self.node[mp];
             slot.key = LuaValue::Str(key);
             slot.dead = false;
-            slot.value = value;
+            slot.value = value.load();
             let delta = self.buffer_bytes() as isize - before as isize;
             return Ok(ShortStrSetOutcome::InsertedResized(delta));
         }
@@ -1154,12 +1154,12 @@ impl TableInner {
             let slot = &mut self.node[mp];
             slot.key = LuaValue::Str(key);
             slot.dead = false;
-            slot.value = value;
+            slot.value = value.load();
             return Ok(ShortStrSetOutcome::InsertedNoResize);
         }
         let f = match self.get_free_pos() {
             Some(idx) => idx,
-            None => return self.rehash_and_set_short_str(key, value),
+            None => return self.rehash_and_set_short_str(key, value.load()),
         };
         let othern = self.main_position_from_node(mp);
         if othern != mp {
@@ -1179,7 +1179,7 @@ impl TableInner {
                 prev = (prev as isize + self.node[prev].next as isize) as usize;
             }
             self.node[prev].next = (f as isize - prev as isize) as i32;
-            let mp_key = self.node[mp].key_value();
+            let mp_key = self.node[mp].key.load();
             let mp_val = self.node[mp].value.load();
             let mp_next = self.node[mp].next;
             self.node[f].key = mp_key;
@@ -1194,7 +1194,7 @@ impl TableInner {
             let slot = &mut self.node[mp];
             slot.key = LuaValue::Str(key);
             slot.dead = false;
-            slot.value = value;
+            slot.value = value.load();
         } else {
             if self.node[mp].next != 0 {
                 let target = (mp as isize + self.node[mp].next as isize) as usize;
@@ -1207,7 +1207,7 @@ impl TableInner {
             slot.key = LuaValue::Str(key);
             slot.dead = false;
             debug_assert!(matches!(slot.value, LuaValue::Nil));
-            slot.value = value;
+            slot.value = value.load();
         }
         Ok(ShortStrSetOutcome::InsertedNoResize)
     }
@@ -1863,13 +1863,13 @@ impl LuaTable {
     pub fn try_insert_absent_short_str(
         &self,
         k: GcRef<LuaString>,
-        v: LuaValue,
+        v: &LuaValue,
     ) -> Result<ShortStrSetOutcome, LuaError> {
         let mut inner = self.inner.borrow_mut();
         if k.is_short() {
             inner.insert_absent_short_str(k, v)
         } else {
-            inner.set_short_str_cold(k, v)
+            inner.set_short_str_cold(k, v.load())
         }
     }
 

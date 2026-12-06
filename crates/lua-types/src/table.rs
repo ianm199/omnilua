@@ -190,7 +190,7 @@ fn lua_string_content_eq(a: &GcRef<LuaString>, b: &GcRef<LuaString>) -> bool {
     GcRef::ptr_eq(a, b) || (a.hash() == b.hash() && a.as_bytes() == b.as_bytes())
 }
 
-/// Outcome of [`LuaTable::try_raw_set_short_str`], telling the VM whether a
+/// Outcome of [`LuaTable::try_insert_absent_short_str`], telling the VM whether a
 /// new key was inserted (needing a key write barrier) and whether backing
 /// buffers resized (needing a pacer byte-delta adjustment).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1859,7 +1859,7 @@ impl LuaTable {
 
     /// Insert a string key that `try_update_short_str` already verified absent
     /// (for short strings), or fall back to full set for long strings.
-    #[inline(never)]
+    #[inline(always)]
     pub fn try_insert_absent_short_str(
         &self,
         k: GcRef<LuaString>,

@@ -1084,11 +1084,15 @@ fn raw_set_short_str_absent(
     match (**t).try_insert_absent_short_str(k, &v)? {
         lua_types::table::ShortStrSetOutcome::Updated => Ok(()),
         lua_types::table::ShortStrSetOutcome::InsertedNoResize => {
-            state.gc_table_barrier_back(t, &LuaValue::Str(k));
+            if t.0.color() == lua_gc::Color::Black || t.0.age().is_old() {
+                state.gc_table_barrier_back_slow(t, &LuaValue::Str(k));
+            }
             Ok(())
         }
         lua_types::table::ShortStrSetOutcome::InsertedResized(delta) => {
-            state.gc_table_barrier_back(t, &LuaValue::Str(k));
+            if t.0.color() == lua_gc::Color::Black || t.0.age().is_old() {
+                state.gc_table_barrier_back_slow(t, &LuaValue::Str(k));
+            }
             t.0.account_buffer(&state.heap, delta);
             Ok(())
         }
@@ -4365,9 +4369,37 @@ impl LuaState {
         if !v.is_collectable() {
             return;
         }
+        self.gc_table_barrier_back_collectable(t, v);
+    }
+
+    #[inline(never)]
+    fn gc_table_barrier_back_collectable(&mut self, t: &GcRef<LuaTable>, v: &LuaValue) {
+        if t.0.color() != lua_gc::Color::Black && !t.0.age().is_old() {
+            return;
+        }
+        self.gc_table_barrier_back_slow(t, v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gc_table_barrier_back_slow(&mut self, t: &GcRef<LuaTable>, v: &LuaValue) {
         self.gc().table_barrier_back(t, v);
     }
+
+    #[inline(never)]
     pub fn gc_barrier_upval(&mut self, uv: &GcRef<UpVal>, v: &LuaValue) {
+        if !v.is_collectable() {
+            return;
+        }
+        if uv.0.color() != lua_gc::Color::Black && !uv.0.age().is_old() {
+            return;
+        }
+        self.gc_barrier_upval_slow(uv, v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn gc_barrier_upval_slow(&mut self, uv: &GcRef<UpVal>, v: &LuaValue) {
         self.gc().barrier(uv, v);
     }
     /// Compares `GlobalState::current_thread_id` against `main_thread_id`;

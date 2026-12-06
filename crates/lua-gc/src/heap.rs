@@ -2991,7 +2991,7 @@ impl Heap {
         let survival = self.survival.get();
         let old1 = self.old1.get();
 
-        let (psurvival, new_old1) = self.sweep_young_range(
+        let (psurvival, _) = self.sweep_young_range(
             NonNull::from(&self.head),
             survival,
             &mut next_revisit,
@@ -3011,11 +3011,13 @@ impl Heap {
             &mut freed_bytes,
             &mut stats,
         );
+        let new_old1 = unsafe { psurvival.as_ref().get() };
+        let new_reallyold = self.old1.get();
 
         let finobjsur = self.finobjsur.get();
         let finobjold1 = self.finobjold1.get();
         let mut dummy_firstold1 = None;
-        let (pfinobjsur, new_finobjold1) = self.sweep_young_range(
+        let (pfinobjsur, _) = self.sweep_young_range(
             NonNull::from(&self.finobj),
             finobjsur,
             &mut next_revisit,
@@ -3035,6 +3037,8 @@ impl Heap {
             &mut freed_bytes,
             &mut stats,
         );
+        let new_finobjold1 = unsafe { pfinobjsur.as_ref().get() };
+        let new_finobjrold = self.finobjold1.get();
         self.sweep_young_range(
             NonNull::from(&self.tobefnz),
             None,
@@ -3082,11 +3086,11 @@ impl Heap {
         recycled.clear();
         *self.grayagain_scratch.borrow_mut() = recycled;
         self.replace_grayagain(next_revisit);
-        self.reallyold.set(old1);
+        self.reallyold.set(new_reallyold);
         self.old1.set(new_old1);
         self.survival.set(self.head.get());
         self.firstold1.set(firstold1);
-        self.finobjrold.set(finobjold1);
+        self.finobjrold.set(new_finobjrold);
         self.finobjold1.set(new_finobjold1);
         self.finobjsur.set(self.finobj.get());
         self.last_sweep_stats.set(stats);

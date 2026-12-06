@@ -1814,19 +1814,47 @@ impl Heap {
     }
 
     #[inline]
-    fn alloc_box_in_place<T>(header: GcHeader, value: T) -> NonNull<GcBox<T>> {
+    fn alloc_and_init_box<T, E>(
+        white: Color,
+        flags: u8,
+        next: Option<NonNull<GcBox<dyn Trace>>>,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<(NonNull<GcBox<T>>, usize), E> {
         let layout = std::alloc::Layout::new::<GcBox<T>>();
-        // SAFETY: `GcBox<T>` is non-zero-sized because `GcHeader` is 16/24 bytes.
-        // We check for null allocation failure and initialize both fields in place
-        // on the global allocator so `Box::from_raw` can later drop and free it.
+        struct RawAllocGuard {
+            raw: *mut u8,
+            layout: std::alloc::Layout,
+        }
+        impl Drop for RawAllocGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.raw` was allocated with `self.layout` by the global allocator.
+                unsafe { std::alloc::dealloc(self.raw, self.layout) };
+            }
+        }
+        // SAFETY: `GcBox<T>` is non-zero-sized (`GcHeader` is 16/24 bytes).
+        // Null allocations abort via `handle_alloc_error`; `RawAllocGuard` frees
+        // raw storage if `init` returns `Err` or unwinds; both fields are
+        // initialized before `forget(guard)` hands ownership to the heap list.
         unsafe {
-            let raw = std::alloc::alloc(layout) as *mut GcBox<T>;
+            let raw = std::alloc::alloc(layout);
             if raw.is_null() {
                 std::alloc::handle_alloc_error(layout);
             }
-            std::ptr::addr_of_mut!((*raw).header).write(header);
-            std::ptr::addr_of_mut!((*raw).value).write(value);
-            NonNull::new_unchecked(raw)
+            let guard = RawAllocGuard { raw, layout };
+            let box_ptr = raw as *mut GcBox<T>;
+            let val_slot = &mut *(std::ptr::addr_of_mut!((*box_ptr).value)
+                as *mut std::mem::MaybeUninit<T>);
+            let extra_bytes = init(val_slot)?;
+            let size = std::mem::size_of::<GcBox<T>>().saturating_add(extra_bytes);
+            std::ptr::addr_of_mut!((*box_ptr).header).write(GcHeader {
+                color: Cell::new(white),
+                age: Cell::new(GcAge::New),
+                flags: Cell::new(flags),
+                size: Cell::new(size.min(u32::MAX as usize) as u32),
+                next: Cell::new(next),
+            });
+            std::mem::forget(guard);
+            Ok((NonNull::new_unchecked(box_ptr), size))
         }
     }
 
@@ -1842,32 +1870,64 @@ impl Heap {
     /// owned buffers against the pacer in one step.
     #[inline]
     pub fn allocate_with_extra<T: Trace + 'static>(&self, value: T, extra_bytes: usize) -> Gc<T> {
+        match self.try_allocate_init::<T, std::convert::Infallible>(|slot| {
+            slot.write(value);
+            Ok(extra_bytes)
+        }) {
+            Ok(gc) => gc,
+            Err(never) => match never {},
+        }
+    }
+
+    /// Allocate a `GcBox<T>` and construct `T` directly into the heap slot via
+    /// `init`, avoiding stack staging copies. `init` returns any extra backing
+    /// buffer bytes to charge alongside `size_of::<GcBox<T>>()`.
+    #[inline(always)]
+    pub fn try_allocate_init<T: Trace + 'static, E>(
+        &self,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<Gc<T>, E> {
         if self.closed.get() && !self.tearing_down.get() {
             self.panic_closed();
         }
         if self.is_bootstrapping() {
-            return self.allocate_uncollected(value);
+            return self.try_allocate_uncollected_init(init);
         }
-        let size = std::mem::size_of::<GcBox<T>>().saturating_add(extra_bytes);
-        let head = self.head.get();
-        let ptr = Self::alloc_box_in_place(
-            GcHeader {
-                color: Cell::new(self.current_white.get()),
-                age: Cell::new(GcAge::New),
-                flags: Cell::new(HDR_COLLECTED | HDR_HEAP_OWNED),
-                size: Cell::new(size.min(u32::MAX as usize) as u32),
-                next: Cell::new(head),
-            },
-            value,
-        );
+        let (ptr, size) = Self::alloc_and_init_box(
+            self.current_white.get(),
+            HDR_COLLECTED | HDR_HEAP_OWNED,
+            self.head.get(),
+            init,
+        )?;
         let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
         self.head.set(Some(dyn_ptr));
         self.bytes.set(self.bytes.get() + size);
         self.objects.set(self.objects.get() + 1);
-        Gc {
+        Ok(Gc {
             ptr,
             _marker: PhantomData,
-        }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_allocate_uncollected_init<T: Trace + 'static, E>(
+        &self,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<Gc<T>, E> {
+        self.assert_open();
+        let (ptr, _) = Self::alloc_and_init_box(
+            self.current_white.get(),
+            HDR_HEAP_OWNED,
+            self.uncollected.get(),
+            init,
+        )?;
+        let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
+        self.uncollected.set(Some(dyn_ptr));
+        Ok(Gc {
+            ptr,
+            _marker: PhantomData,
+        })
     }
 
     /// Allocate a `GcBox<T>` owned by this heap but linked onto neither
@@ -1880,6 +1940,8 @@ impl Heap {
     /// Does not charge `bytes`/`objects` — those drive collection pacing and
     /// diagnostics for the collectable set; an object that sweep never visits
     /// would inflate them permanently.
+    #[cold]
+    #[inline(never)]
     pub fn allocate_uncollected<T: Trace + 'static>(&self, value: T) -> Gc<T> {
         self.assert_open();
         let size = std::mem::size_of::<GcBox<T>>();

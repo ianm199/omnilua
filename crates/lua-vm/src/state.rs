@@ -2640,14 +2640,19 @@ impl LuaState {
     #[inline]
     pub fn new_table(&mut self) -> GcRef<LuaTable> {
         self.mark_gc_check_needed();
-        GcRef::new_on(&self.heap, LuaTable::placeholder())
+        match GcRef::try_new_on_init::<std::convert::Infallible>(&self.heap, |slot| {
+            slot.write(LuaTable::placeholder());
+            Ok(0)
+        }) {
+            Ok(t) => t,
+            Err(never) => match never {},
+        }
     }
 
     /// Create a fresh table with pre-sized array/hash parts.
     ///
-    /// Allocates the backing array/hash buffers before boxing the table so
-    /// construction charges total bytes in one heap allocation with no
-    /// intermediate placeholder or resize pass.
+    /// Allocates the GC box first and constructs the table directly into it so
+    /// no intermediate stack copy or resize pass runs.
     #[inline]
     pub fn new_table_with_sizes(
         &mut self,
@@ -2655,8 +2660,9 @@ impl LuaState {
         hash_size: u32,
     ) -> Result<GcRef<LuaTable>, LuaError> {
         self.mark_gc_check_needed();
-        let (table, extra_bytes) = LuaTable::with_sizes(array_size, hash_size)?;
-        Ok(GcRef::new_on_with_extra(&self.heap, table, extra_bytes))
+        GcRef::try_new_on_init(&self.heap, |slot| {
+            LuaTable::init_with_sizes(slot, array_size, hash_size)
+        })
     }
 
     /// Intern a byte string in the global string pool.

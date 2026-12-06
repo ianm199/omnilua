@@ -83,6 +83,16 @@ impl<T: Trace + 'static> GcRef<T> {
     pub fn new_on_with_extra(heap: &lua_gc::Heap, value: T, extra_bytes: usize) -> Self {
         GcRef(heap.allocate_with_extra(value, extra_bytes))
     }
+
+    /// Allocate directly on `heap` and initialize `T` in place inside the
+    /// allocated GC box.
+    #[inline(always)]
+    pub fn try_new_on_init<E>(
+        heap: &lua_gc::Heap,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<Self, E> {
+        heap.try_allocate_init(init).map(GcRef)
+    }
 }
 
 impl<T: Trace + 'static> GcRef<T> {

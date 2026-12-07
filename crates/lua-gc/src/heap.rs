@@ -1195,6 +1195,7 @@ pub struct Marker {
     cycle_marked: Vec<NonNull<GcBox<dyn Trace>>>,
     visited: IdentityHashSet,
     stats: MarkerStats,
+    new_marks: usize,
     mode: MarkerMode,
 }
 
@@ -1212,6 +1213,7 @@ impl Marker {
                 IdentityBuildHasher::default(),
             ),
             stats: MarkerStats::default(),
+            new_marks: 0,
             mode,
         }
     }
@@ -1255,6 +1257,7 @@ impl Marker {
                         header.color.set(Color::Black);
                         let age = header.age.get();
                         self.stats.marked += 1;
+                        self.new_marks += 1;
                         self.stats.traced += 1;
                         if age.is_old() {
                             self.stats.marked_old += 1;
@@ -1276,6 +1279,7 @@ impl Marker {
                     }
                     let age = header.age.get();
                     self.stats.marked += 1;
+                    self.new_marks += 1;
                     self.stats.traced += 1;
                     if age.is_old() {
                         self.stats.marked_old += 1;
@@ -1294,10 +1298,16 @@ impl Marker {
                         if header.color.get().is_white() {
                             header.color.set(Color::Black);
                             self.stats.marked += 1;
+                            self.new_marks += 1;
                             self.stats.marked_young += 1;
                             self.stats.traced += 1;
                             self.stats.traced_young += 1;
                         }
+                        return;
+                    }
+                    if matches!(age, GcAge::Old) {
+                        self.stats.marked += 1;
+                        self.stats.marked_old += 1;
                         return;
                     }
                 }
@@ -1313,6 +1323,7 @@ impl Marker {
             self.cycle_marked.push(ptr);
             let age = header.age.get();
             self.stats.marked += 1;
+            self.new_marks += 1;
             if age.is_old() {
                 self.stats.marked_old += 1;
             } else {
@@ -1344,6 +1355,7 @@ impl Marker {
                         header.color.set(Color::Gray);
                         let age = header.age.get();
                         self.stats.marked += 1;
+                        self.new_marks += 1;
                         if age.is_old() {
                             self.stats.marked_old += 1;
                         } else {
@@ -1363,6 +1375,7 @@ impl Marker {
                     }
                     let age = header.age.get();
                     self.stats.marked += 1;
+                    self.new_marks += 1;
                     if age.is_old() {
                         self.stats.marked_old += 1;
                     } else {
@@ -1379,9 +1392,15 @@ impl Marker {
                         if header.color.get().is_white() {
                             header.color.set(Color::Gray);
                             self.stats.marked += 1;
+                            self.new_marks += 1;
                             self.stats.marked_young += 1;
                             self.gray_queue.push(ptr);
                         }
+                        return;
+                    }
+                    if matches!(age, GcAge::Old) {
+                        self.stats.marked += 1;
+                        self.stats.marked_old += 1;
                         return;
                     }
                 }
@@ -1397,6 +1416,7 @@ impl Marker {
             self.cycle_marked.push(ptr);
             let age = header.age.get();
             self.stats.marked += 1;
+            self.new_marks += 1;
             if age.is_old() {
                 self.stats.marked_old += 1;
             } else {
@@ -1419,6 +1439,7 @@ impl Marker {
         if self.visited.insert(id) {
             let age = header.age.get();
             self.stats.marked += 1;
+            self.new_marks += 1;
             if age.is_old() {
                 self.stats.marked_old += 1;
             } else {
@@ -1475,7 +1496,7 @@ impl Marker {
     /// ephemeron-convergence fixed-point loop to detect when an iteration
     /// added no new reachable objects and the loop can terminate.
     pub fn visited_count(&self) -> usize {
-        self.stats.marked
+        self.new_marks
     }
 
     /// Return diagnostic counters for the current mark phase.
@@ -1619,7 +1640,7 @@ const GC_MIN_THRESHOLD: usize = 1024 * 1024;
 const FREELIST_ALIGN: usize = 8;
 const FREELIST_MAX_SIZE: usize = 128;
 const FREELIST_BUCKETS: usize = (FREELIST_MAX_SIZE / FREELIST_ALIGN) + 1;
-const FREELIST_BUCKET_CAP: u16 = 65535;
+const FREELIST_BUCKET_CAP: u32 = 262_144;
 
 pub struct Heap {
     /// Head of the singly-linked allgc list (heap-owned objects not currently
@@ -1800,7 +1821,7 @@ pub struct Heap {
     /// the next `*mut u8` pointer in its first word. Drained in `drop_all`.
     freelist_heads: [Cell<*mut u8>; FREELIST_BUCKETS],
     /// Current entry count per freelist bucket, capped at `FREELIST_BUCKET_CAP`.
-    freelist_counts: [Cell<u16>; FREELIST_BUCKETS],
+    freelist_counts: [Cell<u32>; FREELIST_BUCKETS],
 }
 
 impl Heap {
@@ -3169,6 +3190,7 @@ impl Heap {
                 cycle_marked,
                 visited,
                 stats: MarkerStats::default(),
+                new_marks: 0,
                 mode,
             },
             None => Marker::new_with_capacity(mode, self.objects.get()),

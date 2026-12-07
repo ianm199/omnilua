@@ -130,6 +130,34 @@ impl InternSlot {
     };
 }
 
+#[inline(always)]
+fn short_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut ac = a.chunks_exact(8);
+    let mut bc = b.chunks_exact(8);
+    for (ax, bx) in ac.by_ref().zip(bc.by_ref()) {
+        if u64::from_ne_bytes(ax.try_into().unwrap())
+            != u64::from_ne_bytes(bx.try_into().unwrap())
+        {
+            return false;
+        }
+    }
+    let ar = ac.remainder();
+    let br = bc.remainder();
+    if ar.len() >= 4 {
+        if u32::from_ne_bytes(ar[..4].try_into().unwrap())
+            != u32::from_ne_bytes(br[..4].try_into().unwrap())
+        {
+            return false;
+        }
+        ar[4..].iter().eq(br[4..].iter())
+    } else {
+        ar.iter().eq(br.iter())
+    }
+}
+
 /// Flat open-addressed short-string intern table. Stores `(hash, len, Option<GcRef<LuaString>>)`
 /// inline (16 bytes per slot) so probes reject hash and length mismatches without dereferencing
 /// `GcBox<LuaString>`, and deletes via backward-shift removal so tombstones never accumulate.
@@ -174,7 +202,7 @@ impl InternedStringMap {
         loop {
             let slot = slots[idx];
             let s = slot.s?;
-            if slot.hash == hash && slot.len == len_u8 && s.as_bytes() == bytes {
+            if slot.hash == hash && slot.len == len_u8 && short_bytes_eq(s.as_bytes(), bytes) {
                 return Some(s);
             }
             idx = (idx + 1) & mask;
@@ -603,38 +631,36 @@ impl Default for StackValue {
 /// The C intrusive doubly-linked list (`previous`, `next` as raw pointers) is
 /// replaced by `Option<CallInfoIdx>` indices into `LuaState::call_info`.
 #[derive(Clone)]
+#[repr(C)]
 pub struct CallInfo {
-    pub func: StackIdx,
+    pub u: CallInfoFrame,
 
-    pub top: StackIdx,
+    pub u2: CallInfoExtra,
 
     pub previous: Option<CallInfoIdx>,
 
     pub next: Option<CallInfoIdx>,
 
-    pub u: CallInfoFrame,
-
-    pub u2: CallInfoExtra,
-
     pub nresults: i16,
 
-    /// Bit-packed `CIST_*` flags.
+    /// Bit-packed `CIST_*` flags. Placed between `nresults` and `func` so
+    /// zeroing `callstatus` cannot coalesce with adjacent zeroed fields into
+    /// a wider store that stalls the 16-bit read on return.
     pub callstatus: u16,
 
-    /// Lua 5.5: number of `__call` metamethods traversed before entering this
-    /// frame. Upstream stores this in the repacked 5.5 `callstatus` bits; keep
-    /// it separate here so older transfer/recover-status bits stay unchanged.
-    pub call_metamethods: u8,
+    pub func: StackIdx,
+
+    pub top: StackIdx,
 
     /// Lua 5.1: count of tail calls "lost" into this reused frame. Mirrors C
     /// 5.1's `ci->tailcalls`. Each `OP_TAILCALL` reuses the current frame and
     /// increments this; a normal call gets a fresh slot (via `next_ci`) where
-    /// it is reset to 0. Used only by the 5.1 `debug.getstack` level walk to
-    /// synthesize the `(tail call)` frames the 5.1 debug model exposes; 5.2+
-    /// dropped that model in favour of the `istailcall` flag and never read it.
-    /// Lives in the 3 spare bytes after `call_metamethods`, so `CallInfo` stays
-    /// 72 B (the size guard above still holds).
+    /// it is reset to 0.
     pub tailcalls: u16,
+
+    /// Lua 5.5: number of `__call` metamethods traversed before entering this
+    /// frame.
+    pub call_metamethods: u8,
 }
 
 /// Compile-time guard that the T2-C2 `CallInfoFrame` flatten kept the per-frame
@@ -2439,7 +2465,7 @@ pub struct LuaState {
 
     /// Cached `"__index"` tag-method string (`GlobalState.tmname[Index]`),
     /// avoiding a `RefCell<GlobalState>` borrow on every metatable lookup.
-    pub(crate) cached_tm_index: Option<GcRef<LuaString>>,
+    pub cached_tm_index: Option<GcRef<LuaString>>,
 
     /// Active hook-trap latch mirrored from the current Lua frame so
     /// `vm::execute` does not keep a live `trap` local in the dispatch loop.
@@ -2870,7 +2896,7 @@ impl LuaState {
                     return Ok(existing);
                 }
             }
-            let s = LuaString::from_slice(bytes);
+            let s = LuaString::from_slice_with_hash(bytes, hash);
             let extra = s.buffer_bytes();
             let new_ref = GcRef::new_on_with_extra(&self.heap, s, extra);
             self.global_mut().interned_lt.insert(new_ref.clone());

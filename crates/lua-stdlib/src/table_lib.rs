@@ -395,6 +395,17 @@ pub fn unpack(state: &mut LuaState) -> Result<usize, LuaError> {
         )));
     }
     let n = n as i64;
+    let base = state.ci_base(state.ci).0 as usize;
+    if i >= 1 {
+        if let LuaValue::Table(tbl) = state.stack[base].val {
+            if !tbl.has_metatable() && (e as u64) <= tbl.array_len() as u64 {
+                tbl.visit_array_range((i - 1) as usize, e as usize, |v| {
+                    state.push(v);
+                });
+                return Ok(n as usize);
+            }
+        }
+    }
     let mut k = i;
     while k < e {
         state.table_get_i(1, k)?;

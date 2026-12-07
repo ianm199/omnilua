@@ -1,107 +1,178 @@
 //! `LuaString` — Lua's byte-string (NOT UTF-8). PORT_STRATEGY §3.3.
 //!
-//! A `Box<[u8]>`-backed struct with a short/long flag and a precomputed
-//! content hash; interning lives in `lua-vm`'s `InternedStringMap`.
+//! Short strings (len <= 40, matching Lua's `LUAI_MAXSHORTLEN`) store their
+//! bytes inline inside `LuaString` so they require zero secondary heap
+//! allocation and live in the same cache line as their `GcHeader`. Long
+//! strings store a `Box<[u8]>`. Interning lives in `lua-vm`'s
+//! `InternedStringMap`.
+
+const MAX_INLINE_SHORT_LEN: usize = 40;
+
+#[derive(Debug, Clone)]
+enum StringStorage {
+    Short {
+        hash: u32,
+        len: u8,
+        buf: [u8; MAX_INLINE_SHORT_LEN],
+    },
+    Long {
+        hash: u32,
+        bytes: Box<[u8]>,
+    },
+}
 
 /// Lua's immutable byte-string value.
-///
-/// The byte payload is a `Box<[u8]>`, NOT an `Rc<[u8]>`. Strings are immutable
-/// and GC-owned: every live `LuaString` is reached through a `GcRef<LuaString>`
-/// (the interner stores `GcRef`s, `LuaValue::Str` holds a `GcRef`), and all
-/// value-level sharing happens at that `GcRef` layer. An `Rc<[u8]>` would
-/// co-locate a 16-byte refcount header (strong + weak counts) with the payload
-/// in the string's heap allocation, so every string allocation paid those 16
-/// bytes on top of its `GcBox<LuaString>` for a refcount machinery nothing
-/// uses. Switching to `Box<[u8]>` drops the 16-byte header per string and the
-/// refcount inc/dec traffic; the win is in the heap allocation, not the struct
-/// field (both `Rc<[u8]>` and `Box<[u8]>` are 16-byte fat pointers).
-///
-/// The `#[derive(Clone)]` is retained, but a by-value `LuaString` clone is now
-/// a deep copy (alloc + memcpy) rather than a refcount bump. This is acceptable
-/// because no hot path clones a `LuaString` by value — hot sharing goes through
-/// the `Copy` `GcRef<LuaString>` handle. The only by-value clones are cold
-/// (error-message construction, `GlobalState` init).
 #[derive(Debug, Clone)]
 pub struct LuaString {
-    bytes: Box<[u8]>,
-    is_short: bool,
-    hash: u32,
+    storage: StringStorage,
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<LuaString>() == 48);
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<lua_gc::GcBox<LuaString>>() == 72);
 
 impl LuaString {
     pub fn from_bytes(b: Vec<u8>) -> Self {
-        let is_short = b.len() <= 40;
         let hash = Self::hash_bytes(&b, 0);
-        LuaString {
-            bytes: b.into_boxed_slice(),
-            is_short,
-            hash,
+        if b.len() <= MAX_INLINE_SHORT_LEN {
+            Self::from_slice_with_hash(&b, hash)
+        } else {
+            LuaString {
+                storage: StringStorage::Long {
+                    hash,
+                    bytes: b.into_boxed_slice(),
+                },
+            }
         }
     }
 
-    /// Construct directly from a borrowed slice with a single allocating copy.
-    ///
-    /// `from_bytes` takes an owned `Vec<u8>`, but `Vec<u8> -> Box<[u8]>` via
-    /// `into_boxed_slice` only adopts the existing buffer when it is exactly
-    /// full, otherwise it reallocates; a caller holding only a slice would copy
-    /// twice (once into a `Vec`, once into the `Box`). `Box::from(&[u8])` copies
-    /// the slice straight into the final allocation, matching C's single
-    /// `luaS_newlstr` allocation per string. Hash is computed with the same
-    /// algorithm as `from_bytes`.
+    /// Construct directly from a borrowed slice with a single allocation (zero
+    /// secondary allocation for short strings `len <= 40`).
     pub fn from_slice(b: &[u8]) -> Self {
-        let is_short = b.len() <= 40;
         let hash = Self::hash_bytes(b, 0);
-        LuaString {
-            bytes: Box::from(b),
-            is_short,
-            hash,
+        Self::from_slice_with_hash(b, hash)
+    }
+
+    /// Construct directly from a borrowed slice using a precomputed hash so
+    /// callers like `intern_str` avoid hashing the bytes a second time.
+    #[inline]
+    pub fn from_slice_with_hash(b: &[u8], hash: u32) -> Self {
+        if b.len() <= MAX_INLINE_SHORT_LEN {
+            let mut buf = [0u8; MAX_INLINE_SHORT_LEN];
+            buf[..b.len()].copy_from_slice(b);
+            LuaString {
+                storage: StringStorage::Short {
+                    hash,
+                    len: b.len() as u8,
+                    buf,
+                },
+            }
+        } else {
+            LuaString {
+                storage: StringStorage::Long {
+                    hash,
+                    bytes: Box::from(b),
+                },
+            }
         }
     }
 
     pub fn placeholder() -> Self {
-        Self::from_bytes(Vec::new())
+        Self::from_slice(&[])
     }
 
+    #[inline(always)]
     pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-    pub fn is_short(&self) -> bool {
-        self.is_short
-    }
-    pub fn is_long(&self) -> bool {
-        !self.is_short
-    }
-    pub fn hash(&self) -> u32 {
-        self.hash
-    }
-    pub fn buffer_bytes(&self) -> usize {
-        self.bytes.len() + 2 * std::mem::size_of::<usize>()
+        match &self.storage {
+            StringStorage::Short { len, buf, .. } => &buf[..*len as usize],
+            StringStorage::Long { bytes, .. } => bytes,
+        }
     }
 
-    pub fn hash_bytes(bytes: &[u8], seed: u32) -> u32 {
-        // Stub WyHash. Real impl ports bun_wyhash. Stable for now so
-        // intern-table equality works.
-        let mut h: u32 = seed.wrapping_add(0x9e3779b9);
-        for &b in bytes {
-            h = h.wrapping_mul(31).wrapping_add(b as u32);
+    /// Fast inline byte slice access when the caller already knows `self.is_short()`.
+    #[inline(always)]
+    pub fn as_short_bytes(&self) -> Option<&[u8]> {
+        match &self.storage {
+            StringStorage::Short { len, buf, .. } => Some(&buf[..*len as usize]),
+            StringStorage::Long { .. } => None,
         }
-        h
+    }
+
+    #[inline(always)]
+    pub fn len(&self) -> usize {
+        match &self.storage {
+            StringStorage::Short { len, .. } => *len as usize,
+            StringStorage::Long { bytes, .. } => bytes.len(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn is_short(&self) -> bool {
+        matches!(self.storage, StringStorage::Short { .. })
+    }
+
+    #[inline(always)]
+    pub fn is_long(&self) -> bool {
+        !self.is_short()
+    }
+
+    #[inline(always)]
+    pub fn hash(&self) -> u32 {
+        match &self.storage {
+            StringStorage::Short { hash, .. } | StringStorage::Long { hash, .. } => *hash,
+        }
+    }
+
+    #[inline]
+    pub fn buffer_bytes(&self) -> usize {
+        match &self.storage {
+            StringStorage::Short { .. } => 0,
+            StringStorage::Long { bytes, .. } => bytes.len() + 2 * std::mem::size_of::<usize>(),
+        }
+    }
+
+    #[inline]
+    pub fn hash_bytes(bytes: &[u8], seed: u32) -> u32 {
+        const K1: u64 = 0x9e37_79b9_7f4a_7c15;
+        const K2: u64 = 0x517c_c1b7_2722_0a95;
+        let len = bytes.len();
+        let mut h: u64 = ((seed as u64) ^ (len as u64)).wrapping_mul(K1);
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+            h = (h ^ word).wrapping_mul(K2);
+        }
+        let rem = chunks.remainder();
+        if rem.len() >= 4 {
+            let word = u32::from_ne_bytes(rem[..4].try_into().unwrap()) as u64;
+            h = (h ^ word).wrapping_mul(K2);
+            for &b in &rem[4..] {
+                h = (h ^ (b as u64)).wrapping_mul(K2);
+            }
+        } else {
+            for &b in rem {
+                h = (h ^ (b as u64)).wrapping_mul(K2);
+            }
+        }
+        h ^= h >> 32;
+        h = h.wrapping_mul(K1);
+        (h >> 32) as u32
     }
 
     pub fn hash_long(&mut self) -> u32 {
-        self.hash
+        self.hash()
     }
 }
 
 impl PartialEq for LuaString {
     fn eq(&self, other: &Self) -> bool {
-        self.bytes == other.bytes
+        self.as_bytes() == other.as_bytes()
     }
 }
 impl Eq for LuaString {}

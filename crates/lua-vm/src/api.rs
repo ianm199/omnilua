@@ -2022,36 +2022,45 @@ pub fn set_metatable(state: &mut LuaState, objindex: i32) -> Result<bool, LuaErr
     let obj = index_to_value(state, objindex);
     match obj {
         LuaValue::Table(ref tbl) => {
-            if mt.is_some() {
-                state.gc().obj_barrier(tbl, mt.as_ref().unwrap());
+            let old_weak = tbl.weak_mode();
+            let only_index = mt
+                .as_ref()
+                .zip(state.cached_tm_index.as_ref())
+                .is_some_and(|(m, idx_name)| m.is_only_short_str_key(idx_name));
+            if let Some(ref mt_table) = mt {
+                state.gc().obj_barrier(tbl, mt_table);
             }
-            tbl.set_metatable(mt.clone());
-            if tbl.weak_mode() == 0 {
-                state
-                    .global_mut()
-                    .weak_tables_registry
-                    .remove_identity(tbl.identity());
+            if only_index {
+                tbl.set_metatable_known_strong(mt);
+                if old_weak != 0 {
+                    state
+                        .global_mut()
+                        .weak_tables_registry
+                        .remove_identity(tbl.identity());
+                }
             } else {
-                state
-                    .global_mut()
-                    .weak_tables_registry
-                    .push_unique(WeakTableEntry::new(tbl));
-            }
-            // Phase-B finalizer registration: if the new metatable carries
-            // `__gc` and `obj` was not already registered, pin `obj` in the
-            // pending-finalizers list so that `run_pending_finalizers` can
-            // invoke the finalizer before the object is freed.
-            //
-            // Lua 5.1 has no `__gc` on tables — only userdata can be finalized.
-            // Setting `__gc` on a table metatable is inert under V51 (no call,
-            // no error). `__gc` on tables was added in 5.2, so only register
-            // table finalizers off V51.
-            let tables_finalizable =
-                !matches!(state.global().lua_version, lua_types::LuaVersion::V51);
-            if tables_finalizable {
-                if let Some(ref mt_table) = mt {
-                    if metatable_has_gc(state, mt_table) {
-                        register_finalizable_object(state, FinalizerObject::Table(tbl.clone()));
+                tbl.set_metatable(mt.clone());
+                let new_weak = tbl.weak_mode();
+                if new_weak == 0 {
+                    if old_weak != 0 {
+                        state
+                            .global_mut()
+                            .weak_tables_registry
+                            .remove_identity(tbl.identity());
+                    }
+                } else {
+                    state
+                        .global_mut()
+                        .weak_tables_registry
+                        .push_unique(WeakTableEntry::new(tbl));
+                }
+                let tables_finalizable =
+                    !matches!(state.global().lua_version, lua_types::LuaVersion::V51);
+                if tables_finalizable {
+                    if let Some(ref mt_table) = mt {
+                        if metatable_has_gc(state, mt_table) {
+                            register_finalizable_object(state, FinalizerObject::Table(tbl.clone()));
+                        }
                     }
                 }
             }

@@ -21,7 +21,9 @@
 //! (the slot its hash maps to), the colliding element *is* in its
 //! own main position.
 
-use std::cell::{Cell, RefCell, UnsafeCell};
+#[cfg(debug_assertions)]
+use std::cell::Cell;
+use std::cell::{RefCell, UnsafeCell};
 
 use crate::closure::{LuaCClosure, LuaCFnPtr, LuaClosure, LuaLClosure};
 use crate::error::LuaError;
@@ -49,7 +51,7 @@ const MAXHSIZE: u32 = 1u32 << MAXHBITS;
 ///
 /// In workloads that create many tiny record-like tables (`binarytrees`),
 /// a dummy→rehash path on every first insert adds avoidable overhead.
-const DUMMY_TABLE_INIT_HASH_NODES: u32 = 4;
+const DUMMY_TABLE_INIT_HASH_NODES: u32 = 1;
 
 /// Bit 7 of `TableFlags`: when set, `alimit` is NOT the real array size.
 const BIT_RAS: u8 = 1 << 7;
@@ -240,11 +242,6 @@ impl TableNode {
     #[inline(always)]
     fn val_is_nil(&self) -> bool {
         matches!(self.value, LuaValue::Nil)
-    }
-
-    #[inline(always)]
-    fn val_is_collectable(&self) -> bool {
-        self.value.is_collectable()
     }
 
     #[inline(always)]
@@ -458,10 +455,11 @@ fn frexp(x: f64) -> (f64, i32) {
 // ── TableInner ─────────────────────────────────────────────────────────────────
 
 const NODE_POOL_MAX_LSIZE: usize = 5; // power-of-two lengths 1, 2, 4, 8, 16, 32
-const NODE_POOL_CAPS: [usize; NODE_POOL_MAX_LSIZE + 1] = [32768, 32768, 32768, 16384, 4096, 2048];
+const NODE_POOL_CAPS: [usize; NODE_POOL_MAX_LSIZE + 1] =
+    [131072, 131072, 131072, 32768, 8192, 4096];
 const ARRAY_POOL_MAX_LEN: usize = 16; // exact lengths 1..=16
-const ARRAY_POOL_CAP_SMALL: usize = 16384; // lengths 1..=8
-const ARRAY_POOL_CAP_MED: usize = 4096; // lengths 9..=16
+const ARRAY_POOL_CAP_SMALL: usize = 32768; // lengths 1..=8
+const ARRAY_POOL_CAP_MED: usize = 8192; // lengths 9..=16
 
 thread_local! {
     static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> = const {
@@ -574,51 +572,44 @@ impl Drop for TableInner {
 ///
 /// All mutating algorithms live as `&mut TableInner` methods so they
 /// can be called from the outer `&self` API via `RefCell::borrow_mut`.
+#[repr(C)]
 pub struct TableInner {
-    pub flags: TableFlags,
-    pub lsizenode: u8,
-    pub alimit: u32,
-    /// Array part. A boxed slice — no capacity field — because it only ever
-    /// changes size at a resize/rehash boundary, never via incremental
-    /// `push`, mirroring C's raw `TValue *array` whose length lives in
-    /// `alimit`. Growth and shrink rebuild a fresh box in
-    /// [`TableInner::resize`].
-    pub array: Box<[LuaValue]>,
-    /// Hash part. A boxed slice for the same reason as `array`: every node
-    /// vector is built whole in [`TableInner::set_node_vector`] and swapped
-    /// in, mirroring C's `Node *node` sized by `lsizenode`.
+    /// Hash part (placed first in Cache Line 0 of `GcBox<LuaTable>`).
     pub node: Box<[TableNode]>,
     /// Free-slot search cursor for `get_free_pos`; [`NO_LASTFREE`] means the
-    /// table has no allocated hash part (`isdummy` in C). Stored as a `u32`
-    /// sentinel rather than `Option<usize>` to keep the struct compact
-    /// (W2.3 representation diet); hash parts are capped well below 2^32.
+    /// table has no allocated hash part (`isdummy` in C).
     pub lastfree: u32,
+    pub alimit: u32,
+    pub flags: TableFlags,
+    pub lsizenode: u8,
+    weak_mode: u8,
+    metatable: Option<GcRef<LuaTable>>,
+    /// Array part (placed in bytes 64..80 of `GcBox<LuaTable>` so hash-only
+    /// objects and metatables stay inside Cache Line 0).
+    pub array: Box<[LuaValue]>,
 }
 
 /// Sentinel for [`TableInner::lastfree`]: no allocated hash part.
 pub const NO_LASTFREE: u32 = u32::MAX;
 
-/// Pins the size of [`TableInner`] on 64-bit targets. The array and node
-/// parts are `Box<[T]>` (16 B: pointer + length) rather than `Vec<T>`
-/// (24 B: pointer + length + capacity), which is faithful to C's raw
-/// `TValue *array` / `Node *node` whose lengths live in `alimit` /
-/// `lsizenode` — the parts only ever resize at a rehash boundary, never by
-/// incremental push. Dropping the two `Vec` capacity words removes 16 B per
-/// table box (candidate 9 / `docs/GC_ALLOC_DESIGN_MEMO.md` §R4): 64 B → 48 B.
-/// Gated off 32-bit because the byte count is a 64-bit-layout claim
-/// (`docs/MEASUREMENT_PROTOCOL.md`: the wasm/32-bit lesson).
 #[cfg(target_pointer_width = "64")]
-const _: () = assert!(std::mem::size_of::<TableInner>() == 48);
+const _: () = assert!(std::mem::size_of::<TableInner>() == 56);
+#[cfg(all(target_pointer_width = "64", not(debug_assertions)))]
+const _: () = assert!(std::mem::size_of::<LuaTable>() == 56);
+#[cfg(all(target_pointer_width = "64", not(debug_assertions)))]
+const _: () = assert!(std::mem::size_of::<lua_gc::GcBox<LuaTable>>() == 80);
 
 impl TableInner {
     fn new() -> Self {
         TableInner {
-            flags: TableFlags(0x7F),
-            lsizenode: 0,
-            alimit: 0,
-            array: Box::default(),
             node: Box::default(),
             lastfree: NO_LASTFREE,
+            alimit: 0,
+            flags: TableFlags(0x7F),
+            lsizenode: 0,
+            weak_mode: 0,
+            metatable: None,
+            array: Box::default(),
         }
     }
 
@@ -1610,15 +1601,15 @@ impl TableInner {
     fn try_set_short_str_fast(
         &mut self,
         key: &GcRef<LuaString>,
-        value: LuaValue,
+        value: &LuaValue,
         can_insert_empty: impl FnOnce() -> bool,
-    ) -> Result<(), LuaValue> {
+    ) -> bool {
         debug_assert!(key.is_short());
         let arr_len = self.array.len();
         let nodes = &mut *self.node;
         let len = nodes.len();
         if len == 0 {
-            return Err(value);
+            return false;
         }
         let mask = len - 1;
         let kh = key.hash();
@@ -1627,10 +1618,10 @@ impl TableInner {
         if let Some(ks) = node.key_short_str() {
             if lua_string_content_eq_with_hash(&ks, key, kh) {
                 if node.val_is_nil() {
-                    return Err(value);
+                    return false;
                 }
-                node.set_value(value);
-                return Ok(());
+                node.set_value(value.load());
+                return true;
             }
         } else if node.key_is_nil()
             && node.next == 0
@@ -1639,8 +1630,8 @@ impl TableInner {
             && can_insert_empty()
         {
             node.set_short_str_key(*key);
-            node.set_value(value);
-            return Ok(());
+            node.set_value(value.load());
+            return true;
         }
         let mut nx = node.next;
         let mut n = mp;
@@ -1650,28 +1641,28 @@ impl TableInner {
             if let Some(ks) = node.key_short_str() {
                 if lua_string_content_eq_with_hash(&ks, key, kh) {
                     if node.val_is_nil() {
-                        return Err(value);
+                        return false;
                     }
-                    node.set_value(value);
-                    return Ok(());
+                    node.set_value(value.load());
+                    return true;
                 }
             }
             nx = node.next;
         }
-        Err(value)
+        false
     }
 
     #[inline(always)]
     fn try_update_nonnil_short_str(
         &mut self,
         key: &GcRef<LuaString>,
-        value: LuaValue,
-    ) -> Result<(), LuaValue> {
+        value: &LuaValue,
+    ) -> bool {
         debug_assert!(key.is_short());
         let nodes = &mut *self.node;
         let len = nodes.len();
         if len == 0 {
-            return Err(value);
+            return false;
         }
         let mask = len - 1;
         let kh = key.hash();
@@ -1681,30 +1672,36 @@ impl TableInner {
             if let Some(ks) = node.key_short_str() {
                 if lua_string_content_eq_with_hash(&ks, key, kh) {
                     if node.val_is_nil() {
-                        return Err(value);
+                        return false;
                     }
-                    node.set_value(value);
-                    return Ok(());
+                    node.set_value(value.load());
+                    return true;
                 }
             }
             let nx = node.next;
             if nx == 0 {
-                return Err(value);
+                return false;
             }
             n = n.wrapping_add_signed(nx as isize) & mask;
         }
     }
 
     #[inline(always)]
-    fn try_update_nonnil_int(&mut self, key: i64, value: LuaValue) -> Result<(), LuaValue> {
+    fn try_update_nonnil_int(&mut self, key: i64, value: &LuaValue) -> bool {
         let idx = (key as u64).wrapping_sub(1) as usize;
         if let Some(slot) = self.array.get_mut(idx) {
             if matches!(slot, LuaValue::Nil) {
-                return Err(value);
+                return false;
             }
-            *slot = value;
-            return Ok(());
+            *slot = value.load();
+            return true;
         }
+        self.try_update_nonnil_int_hash(key, value)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_update_nonnil_int_hash(&mut self, key: i64, value: &LuaValue) -> bool {
         let nodes = &mut *self.node;
         let len = nodes.len();
         if len != 0 {
@@ -1715,10 +1712,10 @@ impl TableInner {
                 let node = &mut nodes[n];
                 if node.key_is_int() && node.key_int() == key {
                     if node.val_is_nil() {
-                        return Err(value);
+                        return false;
                     }
-                    node.set_value(value);
-                    return Ok(());
+                    node.set_value(value.load());
+                    return true;
                 }
                 let nx = node.next;
                 if nx == 0 {
@@ -1727,7 +1724,7 @@ impl TableInner {
                 n = n.wrapping_add_signed(nx as isize) & mask;
             }
         }
-        Err(value)
+        false
     }
 
     #[inline(always)]
@@ -2259,11 +2256,6 @@ impl std::fmt::Debug for TableCell {
 #[derive(Debug)]
 pub struct LuaTable {
     inner: TableCell,
-    /// `Cell`, not `RefCell`: `GcRef` is `Copy`, so get/set need no borrow
-    /// flag — 8 bytes instead of 16, and `has_metatable` is just an
-    /// `is_some()` on the loaded value rather than a separate cached bool.
-    metatable: Cell<Option<GcRef<LuaTable>>>,
-    weak_mode: Cell<u8>,
 }
 
 impl std::fmt::Debug for TableInner {
@@ -2280,8 +2272,6 @@ impl Default for LuaTable {
     fn default() -> Self {
         LuaTable {
             inner: TableCell::new(TableInner::new()),
-            metatable: Cell::new(None),
-            weak_mode: Cell::new(0),
         }
     }
 }
@@ -2316,15 +2306,15 @@ impl LuaTable {
             + node.len() * std::mem::size_of::<TableNode>();
         slot.write(LuaTable {
             inner: TableCell::new(TableInner {
-                flags: TableFlags(0x7F),
-                lsizenode,
-                alimit: array_size,
-                array,
                 node,
                 lastfree,
+                alimit: array_size,
+                flags: TableFlags(0x7F),
+                lsizenode,
+                weak_mode: 0,
+                metatable: None,
+                array,
             }),
-            metatable: Cell::new(None),
-            weak_mode: Cell::new(0),
         });
         Ok(extra_bytes)
     }
@@ -2531,15 +2521,18 @@ impl LuaTable {
     pub fn try_set_short_str_fast(
         &self,
         k: &GcRef<LuaString>,
-        v: LuaValue,
+        v: &LuaValue,
         is_young_white: impl FnOnce() -> bool,
-    ) -> Result<(), LuaValue> {
+    ) -> bool {
         if !k.is_short() {
-            return Err(v);
+            return false;
         }
-        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
-        inner.try_set_short_str_fast(k, v, || !self.has_metatable() && is_young_white())
+        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
+            inner.weak_mode &= !INDEX_IS_SELF;
+        }
+        let no_mt = inner.metatable.is_none();
+        inner.try_set_short_str_fast(k, v, || no_mt && is_young_white())
     }
 
     /// Overwrite an existing non-nil short-string slot in one borrow so
@@ -2548,20 +2541,22 @@ impl LuaTable {
     pub fn try_update_nonnil_short_str(
         &self,
         k: &GcRef<LuaString>,
-        v: LuaValue,
-    ) -> Result<(), LuaValue> {
+        v: &LuaValue,
+    ) -> bool {
         if !k.is_short() {
-            return Err(v);
+            return false;
         }
-        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
+        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
+            inner.weak_mode &= !INDEX_IS_SELF;
+        }
         inner.try_update_nonnil_short_str(k, v)
     }
 
     /// Overwrite an existing non-nil integer slot in one borrow so tables
     /// with metatables can bypass `__newindex` without a separate probe.
     #[inline(always)]
-    pub fn try_update_nonnil_int(&self, k: i64, v: LuaValue) -> Result<(), LuaValue> {
+    pub fn try_update_nonnil_int(&self, k: i64, v: &LuaValue) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.try_update_nonnil_int(k, v)
     }
@@ -2606,6 +2601,15 @@ impl LuaTable {
     /// for sizing decisions; NOT the Lua `#t` length operator.
     pub fn array_len(&self) -> usize {
         self.inner.borrow().array.len()
+    }
+
+    /// Invoke `f` with each element in `array[start..end]` under a single borrow.
+    #[inline]
+    pub fn visit_array_range(&self, start: usize, end: usize, mut f: impl FnMut(LuaValue)) {
+        let inner = self.inner.borrow();
+        for v in &inner.array[start..end] {
+            f(v.load());
+        }
     }
 
     /// Shift 1-based array slots `pos..end` up by one into `pos+1..=end`
@@ -2747,13 +2751,48 @@ impl LuaTable {
         !matches!(slot, TableSlotRef::Absent)
     }
 
+    #[inline(always)]
     pub fn metatable(&self) -> Option<GcRef<LuaTable>> {
-        self.metatable.get()
+        self.inner.borrow().metatable
     }
 
     #[inline(always)]
     pub fn has_metatable(&self) -> bool {
-        self.metatable.get().is_some()
+        self.inner.borrow().metatable.is_some()
+    }
+
+    /// True when this table has a single hash node whose key is `key` (the
+    /// `{__index = Class}` metatable shape). Allows callers to skip `__mode`
+    /// and `__gc` probes and hash lookups.
+    #[inline(always)]
+    pub fn is_only_short_str_key(&self, key: &GcRef<LuaString>) -> bool {
+        let inner = self.inner.borrow();
+        let nodes = &*inner.node;
+        nodes.len() == 1
+            && nodes[0]
+                .key_short_str()
+                .is_some_and(|ks| GcRef::ptr_eq(&ks, key))
+    }
+
+    /// Fast lookup for `"__index"` on a metatable, checking the common 1-node
+    /// `{__index = Class}` layout directly before hashing.
+    #[inline(always)]
+    pub fn get_index_field(&self, idx_name: &GcRef<LuaString>) -> LuaValue {
+        let inner = self.inner.borrow();
+        let nodes = &*inner.node;
+        if nodes.len() == 1 {
+            if let Some(ks) = nodes[0].key_short_str() {
+                if GcRef::ptr_eq(&ks, idx_name) {
+                    return nodes[0].value.load();
+                }
+            }
+        }
+        if idx_name.is_short() {
+            inner.get_str_value(idx_name)
+        } else {
+            let slot = inner.get_str_slot(idx_name);
+            inner.slot_value(slot)
+        }
     }
 
     /// Install a metatable. Inspects its `__mode` field eagerly so the
@@ -2761,31 +2800,41 @@ impl LuaTable {
     /// cell again.
     pub fn set_metatable(&self, mt: Option<GcRef<LuaTable>>) {
         let mode = mt.as_ref().map(|t| extract_weak_mode(t)).unwrap_or(0);
-        let kept = self.weak_mode.get() & INDEX_IS_SELF;
-        self.weak_mode.set(kept | mode);
-        self.metatable.set(mt);
+        let mut inner = self.inner.borrow_mut();
+        let kept = inner.weak_mode & INDEX_IS_SELF;
+        inner.weak_mode = kept | mode;
+        inner.metatable = mt;
+    }
+
+    /// Install a metatable already known to have no `__mode` field (strong).
+    #[inline(always)]
+    pub fn set_metatable_known_strong(&self, mt: Option<GcRef<LuaTable>>) {
+        let mut inner = self.inner.borrow_mut();
+        inner.weak_mode &= INDEX_IS_SELF;
+        inner.metatable = mt;
     }
 
     #[inline(always)]
     pub fn weak_mode(&self) -> u8 {
-        self.weak_mode.get() & WEAK_MASK
+        self.inner.borrow().weak_mode & WEAK_MASK
     }
 
     #[inline(always)]
     pub fn is_index_self(&self) -> bool {
-        (self.weak_mode.get() & INDEX_IS_SELF) != 0
+        (self.inner.borrow().weak_mode & INDEX_IS_SELF) != 0
     }
 
     #[inline(always)]
     pub fn set_index_self(&self) {
-        self.weak_mode.set(self.weak_mode.get() | INDEX_IS_SELF);
+        let mut inner = self.inner.borrow_mut();
+        inner.weak_mode |= INDEX_IS_SELF;
     }
 
     #[inline(always)]
     fn clear_index_self(&self) {
-        let m = self.weak_mode.get();
-        if (m & INDEX_IS_SELF) != 0 {
-            self.weak_mode.set(m & !INDEX_IS_SELF);
+        let mut inner = self.inner.borrow_mut();
+        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
+            inner.weak_mode &= !INDEX_IS_SELF;
         }
     }
 
@@ -2814,27 +2863,32 @@ impl LuaTable {
     /// mutably; safe because the marker queues children instead of
     /// recursing, so a table's own trace never re-enters it.
     #[inline]
-    pub(crate) fn trace_entries_with_clearkey(&self, mut f: impl FnMut(&LuaValue)) {
+    pub(crate) fn trace_entries_with_clearkey(&self, m: &mut lua_gc::Marker) -> Option<GcRef<LuaTable>> {
+        use lua_gc::Trace;
         let mut inner = self.inner.borrow_mut();
-        for v in inner.array.iter() {
-            if !matches!(v, LuaValue::Nil) {
-                f(v);
-            }
-        }
         for node in inner.node.iter_mut() {
             if node.val_is_nil() {
                 node.mark_dead_if_collectable();
             } else {
-                if node.key_is_collectable() {
+                if let Some(ks) = node.key_short_str() {
+                    m.mark(ks.0);
+                } else if node.key_is_collectable() {
                     let k = node.key_value();
-                    f(&k);
+                    k.trace(m);
                 }
-                if node.val_is_collectable() {
-                    let v = node.value();
-                    f(&v);
+                if node.value.is_collectable() {
+                    node.value.trace(m);
                 }
             }
         }
+        if inner.alimit != 0 || !inner.flags.is_real_asize() {
+            for v in inner.array.iter() {
+                if v.is_collectable() {
+                    v.trace(m);
+                }
+            }
+        }
+        inner.metatable
     }
 
     pub(crate) fn for_each_entry_internal(&self, mut f: impl FnMut(&LuaValue, &LuaValue)) {
@@ -2984,11 +3038,11 @@ impl LuaTable {
         &self,
         is_reachable: &dyn Fn(&LuaValue) -> bool,
     ) -> Vec<LuaValue> {
-        let mode = self.weak_mode.get();
+        let inner = self.inner.borrow();
+        let mode = inner.weak_mode;
         if (mode & WEAK_KEYS) == 0 || (mode & WEAK_VALUES) != 0 {
             return Vec::new();
         }
-        let inner = self.inner.borrow();
         let mut out = Vec::new();
         for node in inner.node.iter() {
             if node.val_is_nil() {

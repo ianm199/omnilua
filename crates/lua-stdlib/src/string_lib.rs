@@ -514,9 +514,18 @@ pub fn str_byte(state: &mut LuaState) -> Result<usize, LuaError> {
 /// `string.char(...)` — return string built from character codes.
 ///
 pub fn str_char(state: &mut LuaState) -> Result<usize, LuaError> {
-    let n = state.get_top();
-    let mut buf = Vec::with_capacity(n as usize);
-    for i in 1..=n {
+    let base = state.ci_base(state.ci).0 as usize;
+    let top = state.top.0 as usize;
+    let n = top.saturating_sub(base);
+    let mut buf = Vec::with_capacity(n);
+    for idx in 0..n {
+        if let LuaValue::Int(v) = state.stack[base + idx].val {
+            if (v as u64) <= u8::MAX as u64 {
+                buf.push(v as u8);
+                continue;
+            }
+        }
+        let i = (idx + 1) as i32;
         let c = state.check_arg_integer(i)? as u64;
         if c > u8::MAX as u64 {
             return Err(lua_vm::debug::arg_error_impl(

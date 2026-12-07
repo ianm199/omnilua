@@ -52,8 +52,32 @@ warns=0
 
 note()    { printf '%s\n' "$*"; }
 finding() { findings=$((findings+1)); printf 'FINDING: %s\n' "$*"; }
+dump_evidence() {
+    local label="$1" file="$2"
+    [ -f "$file" ] || return 0
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        printf '::group::Failure log: %s\n' "$label"
+    else
+        printf '--- Failure log: %s ---\n' "$label"
+    fi
+    tail -n 80 "$file" || true
+    if [ "${GITHUB_ACTIONS:-}" = "true" ]; then
+        printf '::endgroup::\n'
+    else
+        printf '--- End failure log ---\n'
+    fi
+}
+
+# Self-bootstrap reference/lua-c/testes in fresh worktrees that have not run `make setup`.
+if [ ! -d "$ROOT/reference/lua-c/testes" ] && [ -d "$ROOT/reference/lua-5.4.7-tests" ]; then
+    mkdir -p "$ROOT/reference/lua-c"
+    ln -sfn ../lua-5.4.7-tests "$ROOT/reference/lua-c/testes"
+fi
+
+export RUST_BACKTRACE=1
 
 REPRO_SET=(db gc gengc coroutine locals calls closure errors)
+LUA55_QUAR_SET=(gc gengc nextvar events strings coroutine closure locals calls db)
 STRESS_REPRO_SET=(db coroutine locals)
 
 cargo build -p omnilua-cli -q || { echo "debug build failed" >&2; exit 2; }
@@ -84,26 +108,64 @@ if awk -F'\t' '$3=="FAIL"{exit 1}' harness/canaries/gc/results.tsv; then
 else
     cp harness/canaries/gc/results.tsv "$EVIDENCE/quar-canaries.tsv"
     finding "quarantine canaries failed (see $EVIDENCE/quar-canaries.tsv)"
+    dump_evidence "quarantine canaries" "$EVIDENCE/quar-canaries.log"
 fi
 
-for t in "${REPRO_SET[@]}"; do
-    out="$EVIDENCE/quar-$t.out"
-    if LUA_RS_GC_QUARANTINE=1 run_capture "$out" \
-        harness/run_official_test.sh "reference/lua-c/testes/$t.lua" \
-        && grep -q "^PASS" "$out"; then
-        note "  $t.lua: PASS"
+if [ "$QUAR_ONLY" = "1" ]; then
+    out="$EVIDENCE/quar-lua54-suite.log"
+    if LUA_RS_GC_QUARANTINE=1 TEST_TIMEOUT_S=240 run_capture "$out" \
+        harness/run_official_all.sh --version 5.4; then
+        note "  Lua 5.4 official suite (33/33): PASS"
         rm -f "$out"
     else
-        finding "quarantine $t.lua failed (evidence: $out)"
+        finding "quarantine Lua 5.4 official suite failed (evidence: $out)"
+        dump_evidence "quarantine Lua 5.4 suite" "$out"
+        while IFS=$'\t' read -r tname tstatus _tmsg; do
+            if [ "$tstatus" != "PASS" ] && [ -f "$ROOT/harness/impl/official/$tname.out" ]; then
+                cp "$ROOT/harness/impl/official/$tname.out" "$EVIDENCE/quar-54-$tname.out"
+                dump_evidence "quarantine 5.4 $tname.lua" "$EVIDENCE/quar-54-$tname.out"
+            fi
+        done < "$ROOT/harness/impl/official/run_all.tsv"
     fi
-done
 
-out="$EVIDENCE/quar-db.wrap.out"
-if LUA_RS_GC_QUARANTINE=1 run_capture "$out" "$BIN" harness/impl/official/db.wrap.lua; then
-    note "  db.wrap.lua: PASS"
-    rm -f "$out"
+    if [ -d "$ROOT/reference/lua-5.5.0-tests" ]; then
+        for t in "${LUA55_QUAR_SET[@]}"; do
+            out="$EVIDENCE/quar-55-$t.out"
+            if LUA_RS_GC_QUARANTINE=1 run_capture "$out" \
+                harness/run_official_test.sh --version 5.5 "reference/lua-5.5.0-tests/$t.lua" \
+                && grep -q "^PASS" "$out"; then
+                note "  5.5/$t.lua: PASS"
+                rm -f "$out"
+            else
+                finding "quarantine 5.5/$t.lua failed (evidence: $out)"
+                dump_evidence "quarantine 5.5/$t.lua" "$out"
+            fi
+        done
+    fi
 else
-    finding "quarantine db.wrap.lua failed (evidence: $out)"
+    for t in "${REPRO_SET[@]}"; do
+        out="$EVIDENCE/quar-$t.out"
+        if LUA_RS_GC_QUARANTINE=1 run_capture "$out" \
+            harness/run_official_test.sh "reference/lua-c/testes/$t.lua" \
+            && grep -q "^PASS" "$out"; then
+            note "  $t.lua: PASS"
+            rm -f "$out"
+        else
+            finding "quarantine $t.lua failed (evidence: $out)"
+            dump_evidence "quarantine $t.lua" "$out"
+        fi
+    done
+fi
+
+if [ -f "$ROOT/harness/impl/official/db.wrap.lua" ]; then
+    out="$EVIDENCE/quar-db.wrap.out"
+    if LUA_RS_GC_QUARANTINE=1 run_capture "$out" "$BIN" harness/impl/official/db.wrap.lua; then
+        note "  db.wrap.lua: PASS"
+        rm -f "$out"
+    else
+        finding "quarantine db.wrap.lua failed (evidence: $out)"
+        dump_evidence "quarantine db.wrap.lua" "$out"
+    fi
 fi
 
 if [ "$QUAR_ONLY" = "1" ]; then

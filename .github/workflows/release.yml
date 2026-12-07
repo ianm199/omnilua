@@ -28,8 +28,16 @@ jobs:
             exit 1
           fi
           echo "releasing v$ver"
+      - name: unsafe budget gate
+        run: bash .claude/hooks/unsafe-budget.sh
       - name: make test
         run: make test
+      - name: GC rooting battery (quarantine)
+        run: bash harness/asan-stress.sh --quarantine-only
+      - name: Lua 5.5 official suite
+        run: make conformance-55
+      - name: VM hygiene
+        run: LUA_RS_BIN="$PWD/target/release/omnilua" ./harness/check_vm_hygiene.sh
 
   windows-build:
     name: build + test on windows (msvc)
@@ -49,8 +57,6 @@ jobs:
       # /tmp/lua-refs is absent, so this exercises the baked-constant oracle
       # and unit tests. Excludes the wasm-only crates, which are not published
       # to crates.io and ship via the npm/wasm path.
-      - name: cargo build (workspace, windows)
-        run: cargo build --locked --workspace --exclude lua-wasm --exclude lua-wasm-smoke
       - name: cargo test (workspace, windows)
         run: cargo test --locked --workspace --exclude lua-wasm --exclude lua-wasm-smoke
 

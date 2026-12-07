@@ -23,7 +23,7 @@ CARGO ?= cargo
 TEST_TIMEOUT_S ?= 90
 export TEST_TIMEOUT_S
 
-.PHONY: help test build setup rust conformance conformance-release rooting-battery conformance-55 lua55-reference oracle-55 parity perf scaling profile clean
+.PHONY: help test build setup rust conformance conformance-release conformance-legacy rooting-battery conformance-55 lua55-reference oracle-55 vm-hygiene parity perf scaling profile clean
 
 help:
 	@grep -E '^#   make ' Makefile | sed 's/^#   /  /'
@@ -66,6 +66,15 @@ rooting-battery: build
 
 conformance-55: build
 	./harness/run_official_all.sh --version 5.5 --tests-dir reference/lua-5.5.0-tests
+
+conformance-legacy: build
+	./harness/run_official_all.sh --version 5.3 --skip db
+	./harness/run_official_all.sh --version 5.2 --skip all,files,strings
+	./harness/run_official_all.sh --version 5.1 --skip all,big,main
+
+vm-hygiene:
+	$(CARGO) build --release --bin omnilua
+	LUA_RS_BIN=$(CURDIR)/target/release/omnilua ./harness/check_vm_hygiene.sh
 
 lua55-reference:
 	bash harness/build_lua55_compat_off.sh

@@ -2874,39 +2874,75 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         }
                     }
                     raw_op::BANDK => {
-                        let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = constants[i.arg_c() as usize];
-                        bitwise_op_k(state, ra, &v1, &v2, &mut pc, intop_band);
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kidx = i.arg_c() as usize;
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) =
+                            (&state.stack[rb].val, &constants[kidx])
+                        {
+                            let res = intop_band(*i1, *i2);
+                            pc += 1;
+                            state.stack[ra].val = LuaValue::Int(res);
+                        } else {
+                            let v1 = state.stack[rb].val.load();
+                            let v2 = constants[kidx].load();
+                            bitwise_op_k(state, base + i.arg_a(), &v1, &v2, &mut pc, intop_band);
+                        }
                     }
                     raw_op::BORK => {
-                        let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = constants[i.arg_c() as usize];
-                        bitwise_op_k(state, ra, &v1, &v2, &mut pc, intop_bor);
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kidx = i.arg_c() as usize;
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) =
+                            (&state.stack[rb].val, &constants[kidx])
+                        {
+                            let res = intop_bor(*i1, *i2);
+                            pc += 1;
+                            state.stack[ra].val = LuaValue::Int(res);
+                        } else {
+                            let v1 = state.stack[rb].val.load();
+                            let v2 = constants[kidx].load();
+                            bitwise_op_k(state, base + i.arg_a(), &v1, &v2, &mut pc, intop_bor);
+                        }
                     }
                     raw_op::BXORK => {
-                        let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = constants[i.arg_c() as usize];
-                        bitwise_op_k(state, ra, &v1, &v2, &mut pc, intop_bxor);
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kidx = i.arg_c() as usize;
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) =
+                            (&state.stack[rb].val, &constants[kidx])
+                        {
+                            let res = intop_bxor(*i1, *i2);
+                            pc += 1;
+                            state.stack[ra].val = LuaValue::Int(res);
+                        } else {
+                            let v1 = state.stack[rb].val.load();
+                            let v2 = constants[kidx].load();
+                            bitwise_op_k(state, base + i.arg_a(), &v1, &v2, &mut pc, intop_bxor);
+                        }
                     }
                     raw_op::SHRI => {
-                        let ra = base + i.arg_a();
-                        let v = state.get_at(base + i.arg_b());
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
                         let ic = i.arg_s_c() as i64;
-                        if let Some(ib) = to_integer_ns(&v, F2Imod::Eq) {
+                        if let LuaValue::Int(ib) = state.stack[rb].val {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(shiftl(ib, -ic)));
+                            state.stack[ra].val = LuaValue::Int(shiftl(ib, -ic));
+                        } else if let Some(ib) = to_integer_ns(&state.stack[rb].val, F2Imod::Eq) {
+                            pc += 1;
+                            state.stack[ra].val = LuaValue::Int(shiftl(ib, -ic));
                         }
                     }
                     raw_op::SHLI => {
-                        let ra = base + i.arg_a();
-                        let v = state.get_at(base + i.arg_b());
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
                         let ic = i.arg_s_c() as i64;
-                        if let Some(ib) = to_integer_ns(&v, F2Imod::Eq) {
+                        if let LuaValue::Int(ib) = state.stack[rb].val {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(shiftl(ic, ib)));
+                            state.stack[ra].val = LuaValue::Int(shiftl(ic, ib));
+                        } else if let Some(ib) = to_integer_ns(&state.stack[rb].val, F2Imod::Eq) {
+                            pc += 1;
+                            state.stack[ra].val = LuaValue::Int(shiftl(ic, ib));
                         }
                     }
                     // ── Arithmetic with register operands ──────────────────────
@@ -3183,20 +3219,32 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_NOT ───────────────────────────────────────────────
                     raw_op::NOT => {
-                        let ra = base + i.arg_a();
-                        let rb_v = state.get_at(base + i.arg_b());
-                        let falsy = matches!(rb_v, LuaValue::Nil | LuaValue::Bool(false));
-                        state.set_at(ra, LuaValue::Bool(falsy));
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let falsy = matches!(
+                            &state.stack[rb].val,
+                            LuaValue::Nil | LuaValue::Bool(false)
+                        );
+                        state.stack[ra].val = LuaValue::Bool(falsy);
                     }
                     // ── OP_LEN ───────────────────────────────────────────────
                     raw_op::LEN => {
                         let ra = base + i.arg_a();
                         let rb_idx = base + i.arg_b();
-                        let rb_v = state.get_at(rb_idx);
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(state.ci_top(ci));
-                        obj_len(state, ra, rb_v, rb_idx)?;
-                        trap = state.ci_trap(ci);
+                        match &state.stack[rb_idx.0 as usize].val {
+                            LuaValue::Str(s) => {
+                                let len = s.as_bytes().len() as i64;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(len);
+                            }
+                            LuaValue::Table(tbl) if !tbl.has_metatable() => {
+                                let len = tbl.getn() as i64;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(len);
+                            }
+                            _ => {
+                                let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                                obj_len_slow(state, ci, pc, &mut trap, ra, rb_v, rb_idx)?;
+                            }
+                        }
                     }
                     // ── OP_CONCAT ─────────────────────────────────────────────
                     raw_op::CONCAT => {
@@ -3238,12 +3286,30 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_EQ ─────────────────────────────────────────────────
                     raw_op::EQ => {
-                        let ra_v = state.get_at(base + i.arg_a());
-                        let rb_v = state.get_at(base + i.arg_b());
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(state.ci_top(ci));
-                        let cond = equal_obj(Some(state), &ra_v, &rb_v)? as u32;
-                        trap = state.ci_trap(ci);
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let fast_cond = match (&state.stack[ra_u].val, &state.stack[rb_u].val) {
+                            (LuaValue::Int(a), LuaValue::Int(b)) => Some(a == b),
+                            (LuaValue::Float(a), LuaValue::Float(b)) => Some(a == b),
+                            (LuaValue::Str(s1), LuaValue::Str(s2)) => {
+                                Some(GcRef::ptr_eq(s1, s2) || s1 == s2)
+                            }
+                            (LuaValue::Bool(a), LuaValue::Bool(b)) => Some(a == b),
+                            (LuaValue::Nil, LuaValue::Nil) => Some(true),
+                            (LuaValue::Nil, _) | (_, LuaValue::Nil) => Some(false),
+                            _ => None,
+                        };
+                        let cond = match fast_cond {
+                            Some(c) => c,
+                            None => eq_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                state.stack[ra_u].val.load(),
+                                state.stack[rb_u].val.load(),
+                            )?,
+                        };
                         if (cond as i32) != i.arg_k() {
                             pc += 1;
                         } else {
@@ -3254,24 +3320,29 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_LT ─────────────────────────────────────────────────
                     raw_op::LT => {
-                        let ra_v = state.get_at(base + i.arg_a());
-                        let rb_v = state.get_at(base + i.arg_b());
-                        let cond = if let (LuaValue::Int(ia), LuaValue::Int(ib)) = (&ra_v, &rb_v) {
-                            *ia < *ib
-                        } else if matches!(
-                            (&ra_v, &rb_v),
-                            (
-                                LuaValue::Int(_) | LuaValue::Float(_),
-                                LuaValue::Int(_) | LuaValue::Float(_)
-                            )
-                        ) {
-                            lt_num(&ra_v, &rb_v)
-                        } else {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            state.set_top(state.ci_top(ci));
-                            let r = less_than_others(state, &ra_v, &rb_v)?;
-                            trap = state.ci_trap(ci);
-                            r
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let fast_cond = match (&state.stack[ra_u].val, &state.stack[rb_u].val) {
+                            (LuaValue::Int(ia), LuaValue::Int(ib)) => Some(*ia < *ib),
+                            (LuaValue::Float(fa), LuaValue::Float(fb)) => Some(*fa < *fb),
+                            (LuaValue::Int(ia), LuaValue::Float(fb)) => {
+                                Some(lt_int_float(*ia, *fb))
+                            }
+                            (LuaValue::Float(fa), LuaValue::Int(ib)) => {
+                                Some(lt_float_int(*fa, *ib))
+                            }
+                            _ => None,
+                        };
+                        let cond = match fast_cond {
+                            Some(c) => c,
+                            None => lt_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                state.stack[ra_u].val.load(),
+                                state.stack[rb_u].val.load(),
+                            )?,
                         };
                         if (cond as i32) != i.arg_k() {
                             pc += 1;
@@ -3283,24 +3354,29 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_LE ─────────────────────────────────────────────────
                     raw_op::LE => {
-                        let ra_v = state.get_at(base + i.arg_a());
-                        let rb_v = state.get_at(base + i.arg_b());
-                        let cond = if let (LuaValue::Int(ia), LuaValue::Int(ib)) = (&ra_v, &rb_v) {
-                            *ia <= *ib
-                        } else if matches!(
-                            (&ra_v, &rb_v),
-                            (
-                                LuaValue::Int(_) | LuaValue::Float(_),
-                                LuaValue::Int(_) | LuaValue::Float(_)
-                            )
-                        ) {
-                            le_num(&ra_v, &rb_v)
-                        } else {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            state.set_top(state.ci_top(ci));
-                            let r = less_equal_others(state, &ra_v, &rb_v)?;
-                            trap = state.ci_trap(ci);
-                            r
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let fast_cond = match (&state.stack[ra_u].val, &state.stack[rb_u].val) {
+                            (LuaValue::Int(ia), LuaValue::Int(ib)) => Some(*ia <= *ib),
+                            (LuaValue::Float(fa), LuaValue::Float(fb)) => Some(*fa <= *fb),
+                            (LuaValue::Int(ia), LuaValue::Float(fb)) => {
+                                Some(le_int_float(*ia, *fb))
+                            }
+                            (LuaValue::Float(fa), LuaValue::Int(ib)) => {
+                                Some(le_float_int(*fa, *ib))
+                            }
+                            _ => None,
+                        };
+                        let cond = match fast_cond {
+                            Some(c) => c,
+                            None => le_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                state.stack[ra_u].val.load(),
+                                state.stack[rb_u].val.load(),
+                            )?,
                         };
                         if (cond as i32) != i.arg_k() {
                             pc += 1;
@@ -3452,8 +3528,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_TEST ────────────────────────────────────────────────
                     raw_op::TEST => {
-                        let ra_v = state.get_at(base + i.arg_a());
-                        let cond = !matches!(ra_v, LuaValue::Nil | LuaValue::Bool(false));
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let cond = !matches!(
+                            &state.stack[ra_u].val,
+                            LuaValue::Nil | LuaValue::Bool(false)
+                        );
                         if (cond as i32) != i.arg_k() {
                             pc += 1;
                         } else {
@@ -3465,13 +3544,16 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     // ── OP_TESTSET ─────────────────────────────────────────────
                     //    else { setobj2s(L, ra, rb); donextjump(ci); }
                     raw_op::TESTSET => {
-                        let ra = base + i.arg_a();
-                        let rb_v = state.get_at(base + i.arg_b());
-                        let falsy = matches!(rb_v, LuaValue::Nil | LuaValue::Bool(false));
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let falsy = matches!(
+                            &state.stack[rb_u].val,
+                            LuaValue::Nil | LuaValue::Bool(false)
+                        );
                         if (falsy as i32) == i.arg_k() {
                             pc += 1;
                         } else {
-                            state.set_at(ra, rb_v);
+                            state.stack[ra_u].val = state.stack[rb_u].val.load();
                             let next = code[pc];
                             pc = pc.wrapping_add_signed(next.arg_s_j() as isize + 1);
                             trap = state.ci_trap(ci);
@@ -4221,6 +4303,75 @@ fn fast_get_short_str_mt(
         }
     }
     Some((tbl, first))
+}
+
+#[cold]
+#[inline(never)]
+fn obj_len_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    ra: StackIdx,
+    rb_v: LuaValue,
+    rb_idx: StackIdx,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    obj_len(state, ra, rb_v, rb_idx)?;
+    *trap = state.ci_trap(ci);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn eq_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    ra_v: LuaValue,
+    rb_v: LuaValue,
+) -> Result<bool, LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    let r = equal_obj(Some(state), &ra_v, &rb_v)?;
+    *trap = state.ci_trap(ci);
+    Ok(r)
+}
+
+#[cold]
+#[inline(never)]
+fn lt_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    ra_v: LuaValue,
+    rb_v: LuaValue,
+) -> Result<bool, LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    let r = less_than_others(state, &ra_v, &rb_v)?;
+    *trap = state.ci_trap(ci);
+    Ok(r)
+}
+
+#[cold]
+#[inline(never)]
+fn le_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    ra_v: LuaValue,
+    rb_v: LuaValue,
+) -> Result<bool, LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    let r = less_equal_others(state, &ra_v, &rb_v)?;
+    *trap = state.ci_trap(ci);
+    Ok(r)
 }
 
 #[cold]

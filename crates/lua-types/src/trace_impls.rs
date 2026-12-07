@@ -26,6 +26,7 @@ use lua_gc::{Marker, Trace};
 /// by the heap's gray-queue (the `Color::Gray` check in `mark` makes
 /// re-visits idempotent).
 impl<T: Trace + 'static> Trace for GcRef<T> {
+    #[inline(always)]
     fn trace(&self, m: &mut Marker) {
         m.mark(self.0);
     }
@@ -39,6 +40,7 @@ impl Trace for LuaValue {
         std::any::type_name::<Self>()
     }
 
+    #[inline(always)]
     fn trace(&self, m: &mut Marker) {
         match self {
             LuaValue::Nil
@@ -65,6 +67,10 @@ impl Trace for LuaValue {
 /// LuaString — interned byte string. The `Rc<[u8]>` backing buffer is
 /// owned, not GC-managed, so this impl is intentionally empty.
 impl Trace for LuaString {
+    #[inline(always)]
+    fn has_children() -> bool {
+        false
+    }
 
     fn type_name(&self) -> &'static str {
         std::any::type_name::<Self>()

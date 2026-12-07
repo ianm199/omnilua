@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# run_official_all.sh [--version 5.4] [--tests-dir DIR]
+# run_official_all.sh [--version 5.4] [--tests-dir DIR] [--skip a,b] [--jobs N]
 #
 # Runs a versioned official Lua test tree through the lua-rs binary and reports
 # per-test PASS / FAIL / TIMEOUT plus a final summary line.
@@ -10,7 +10,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
 usage() {
-    echo "usage: $0 [--version 5.1|5.2|5.3|5.4|5.5] [--tests-dir DIR]" >&2
+    echo "usage: $0 [--version 5.1|5.2|5.3|5.4|5.5] [--tests-dir DIR] [--skip a,b] [--jobs N]" >&2
 }
 
 normalize_version() {
@@ -28,11 +28,17 @@ normalize_version() {
 default_tests_dir() {
     case "$1" in
         5.5) echo "$ROOT/reference/lua-5.5.0-tests" ;;
-        5.4) echo "$ROOT/reference/lua-c/testes" ;;
+        5.4)
+            if [ -d "$ROOT/reference/lua-c/testes" ]; then
+                echo "$ROOT/reference/lua-c/testes"
+            else
+                echo "$ROOT/reference/lua-5.4.7-tests"
+            fi
+            ;;
         5.3) echo "$ROOT/reference/lua-5.3.6-tests" ;;
         5.2) echo "$ROOT/reference/extra-tests/lua-5.2.2-tests" ;;
         5.1) echo "$ROOT/reference/extra-tests/lua5.1-tests" ;;
-        *) echo "$ROOT/reference/lua-c/testes" ;;
+        *) echo "$ROOT/reference/lua-5.4.7-tests" ;;
     esac
 }
 
@@ -40,6 +46,8 @@ TEST_TIMEOUT_S=${TEST_TIMEOUT_S:-60}
 BIN="${LUA_RS_BIN:-$ROOT/target/debug/omnilua}"
 VERSION="${OMNILUA_VERSION:-5.4}"
 TESTES_DIR=""
+SKIP_LIST=""
+JOBS="${LUA_RS_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,6 +59,16 @@ while [ $# -gt 0 ]; do
         --tests-dir|--test-dir)
             [ $# -ge 2 ] || { usage; exit 2; }
             TESTES_DIR="$2"
+            shift 2
+            ;;
+        --skip)
+            [ $# -ge 2 ] || { usage; exit 2; }
+            SKIP_LIST="$2"
+            shift 2
+            ;;
+        --jobs|-j)
+            [ $# -ge 2 ] || { usage; exit 2; }
+            JOBS="$2"
             shift 2
             ;;
         -h|--help)
@@ -98,8 +116,16 @@ else
     OUT_DIR="$OUT_ROOT/$VERSION"
 fi
 TSV="$OUT_DIR/run_all.tsv"
-mkdir -p "$OUT_DIR"
+RES_DIR="$OUT_DIR/.res"
+WORK_ROOT="$OUT_DIR/.work"
+mkdir -p "$OUT_DIR" "$RES_DIR" "$WORK_ROOT"
+rm -rf "${RES_DIR:?}"/* "${WORK_ROOT:?}"/*
 : > "$TSV"
+
+cleanup_work() {
+    rm -rf "$WORK_ROOT" "$RES_DIR" 2>/dev/null || true
+}
+trap cleanup_work EXIT
 
 PREAMBLE_EXPR="_soft=true; _port=true; _nomsg=true; _U=false; arg=arg or {}; _G=_G or _ENV; if _VERSION==nil then _VERSION=\"Lua $VERSION\" end"
 
@@ -107,26 +133,38 @@ export LUA_PATH="$TESTES_DIR/?.lua;$TESTES_DIR/?/init.lua;./?.lua;./?/init.lua"
 export LUA_RS_VERBOSE=1
 export OMNILUA_VERSION="$VERSION"
 
-pass=0; fail=0; timeout=0
-declare -a FAILED
+is_skipped() {
+    [ -n "$SKIP_LIST" ] && case ",$SKIP_LIST," in
+        *,"$1",*) return 0 ;;
+    esac
+    return 1
+}
 
-for test_file in "$TESTES_DIR"/*.lua; do
-    [ -e "$test_file" ] || continue
+run_one_test() {
+    local test_file="$1"
+    local base
     base=$(basename "$test_file" .lua)
-    case "$base" in _*) continue ;; esac
 
-    wrap="$OUT_DIR/$base.wrap.lua"
-    outfile="$OUT_DIR/$base.out"
+    local wrap="$OUT_DIR/$base.wrap.lua"
+    local outfile="$OUT_DIR/$base.out"
+    local resfile="$RES_DIR/$base.tsv"
     {
         printf '%s\n' "$PREAMBLE_EXPR"
         printf 'dofile([[%s]])\n' "$test_file"
     } > "$wrap"
 
+    local run_cwd
     case "$base" in
-        all) run_cwd="$TESTES_DIR" ;;
-        *)   run_cwd="$ROOT" ;;
+        all)
+            run_cwd="$TESTES_DIR"
+            ;;
+        *)
+            run_cwd="$WORK_ROOT/$base"
+            mkdir -p "$run_cwd"
+            ;;
     esac
 
+    local rc=0
     if command -v gtimeout >/dev/null 2>&1; then
         ( cd "$run_cwd" && gtimeout --signal=KILL "$TEST_TIMEOUT_S" "$BIN" "$wrap" > "$outfile" 2>&1 )
         rc=$?
@@ -135,9 +173,9 @@ for test_file in "$TESTES_DIR"/*.lua; do
         rc=$?
     else
         ( cd "$run_cwd" && "$BIN" "$wrap" > "$outfile" 2>&1 ) &
-        pid=$!
+        local pid=$!
         ( sleep "$TEST_TIMEOUT_S" && kill -9 "$pid" 2>/dev/null ) &
-        wpid=$!
+        local wpid=$!
         wait "$pid" 2>/dev/null
         rc=$?
         kill "$wpid" 2>/dev/null
@@ -145,29 +183,83 @@ for test_file in "$TESTES_DIR"/*.lua; do
     fi
 
     if [ "$rc" = "137" ] || [ "$rc" = "124" ]; then
-        timeout=$((timeout+1))
-        FAILED+=("$base")
-        printf "  %-20s TIMEOUT (%ds)\n" "$base" "$TEST_TIMEOUT_S"
-        printf '%s\tTIMEOUT\t-\n' "$base" >> "$TSV"
-        continue
+        printf '%s\tTIMEOUT\t-\n' "$base" > "$resfile"
+        return 0
     fi
 
     if [ "$rc" = "0" ] \
         && ! grep -qE "not yet implemented|panicked at|^\[err\]|pcall_k failed" "$outfile"; then
-        pass=$((pass+1))
-        printf "  %-20s PASS\n" "$base"
-        printf '%s\tPASS\t-\n' "$base" >> "$TSV"
+        printf '%s\tPASS\t-\n' "$base" > "$resfile"
     else
-        fail=$((fail+1))
-        FAILED+=("$base")
+        local msg
         msg=$(grep -E "pcall_k failed|panicked at|not yet implemented|^\[err\]|stack overflow|assertion failed|syntax error|attempt to " "$outfile" | head -1)
         if [ -z "$msg" ]; then
             msg=$(awk 'NF { print; exit }' "$outfile")
         fi
-        msg=$(printf '%s' "$msg" | sed -E "s#$ROOT/##g; s#.*target/debug/omnilua: #omnilua: #" | cut -c1-140)
-        printf "  %-20s FAIL  %s\n" "$base" "$msg"
-        printf '%s\tFAIL\t%s\n' "$base" "$msg" >> "$TSV"
+        msg=$(printf '%s' "$msg" | sed -E "s#$ROOT/##g; s#.*target/debug/omnilua: #omnilua: #" | tr '\t\r\n' '   ' | cut -c1-140)
+        printf '%s\tFAIL\t%s\n' "$base" "$msg" > "$resfile"
     fi
+}
+
+declare -a TESTS=()
+for test_file in "$TESTES_DIR"/*.lua; do
+    [ -e "$test_file" ] || continue
+    base=$(basename "$test_file" .lua)
+    case "$base" in _*) continue ;; esac
+    if is_skipped "$base"; then
+        continue
+    fi
+    TESTS+=("$test_file")
+done
+
+if [ "${JOBS:-1}" -le 1 ]; then
+    for test_file in "${TESTS[@]}"; do
+        run_one_test "$test_file"
+    done
+else
+    active=0
+    for test_file in "${TESTS[@]}"; do
+        run_one_test "$test_file" &
+        active=$((active + 1))
+        if [ "$active" -ge "$JOBS" ]; then
+            wait -n 2>/dev/null || wait
+            active=$((active - 1))
+        fi
+    done
+    wait
+fi
+
+pass=0; fail=0; timeout=0
+declare -a FAILED=()
+
+for test_file in "${TESTS[@]}"; do
+    base=$(basename "$test_file" .lua)
+    resfile="$RES_DIR/$base.tsv"
+    if [ ! -f "$resfile" ]; then
+        fail=$((fail + 1))
+        FAILED+=("$base")
+        printf "  %-20s FAIL  missing result\n" "$base"
+        printf '%s\tFAIL\tmissing result\n' "$base" >> "$TSV"
+        continue
+    fi
+    IFS=$'\t' read -r _name status msg < "$resfile"
+    printf '%s\t%s\t%s\n' "$base" "$status" "$msg" >> "$TSV"
+    case "$status" in
+        PASS)
+            pass=$((pass + 1))
+            printf "  %-20s PASS\n" "$base"
+            ;;
+        TIMEOUT)
+            timeout=$((timeout + 1))
+            FAILED+=("$base")
+            printf "  %-20s TIMEOUT (%ds)\n" "$base" "$TEST_TIMEOUT_S"
+            ;;
+        *)
+            fail=$((fail + 1))
+            FAILED+=("$base")
+            printf "  %-20s FAIL  %s\n" "$base" "$msg"
+            ;;
+    esac
 done
 
 total=$((pass+fail+timeout))

@@ -20,7 +20,5 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: cargo build (workspace, windows)
-        run: cargo build --locked --workspace --exclude lua-wasm --exclude lua-wasm-smoke
       - name: cargo test (workspace, windows)
         run: cargo test --locked --workspace --exclude lua-wasm --exclude lua-wasm-smoke

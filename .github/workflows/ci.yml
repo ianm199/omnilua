@@ -13,25 +13,13 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  tests:
-    name: tests (rust + conformance)
+  unsafe-budget:
+    name: unsafe budget gate
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - name: make test
-        run: make test
-      - name: GC rooting battery (quarantine configs)
-        run: bash harness/asan-stress.sh --quarantine-only
-      - name: Embedding API under GC quarantine
-        run: LUA_RS_GC_QUARANTINE=1 cargo test -p omnilua --all-features
-      - name: Lua 5.5 reference build
-        run: make lua55-reference
-      - name: Lua 5.5 snippet oracle
-        run: ./specs/oracle/check.sh 5.5
-      - name: Lua 5.5 official suite
-        run: make conformance-55
+      - name: enforce per-crate unsafe ceilings
+        run: bash .claude/hooks/unsafe-budget.sh
 
   wasm-package:
     name: wasm package
@@ -48,10 +36,85 @@ jobs:
       - name: wasm package gate
         run: WASM_SKIP_BROWSER=1 ./harness/check_wasm_package.sh
 
-  unsafe-budget:
-    name: unsafe budget gate
+  rust-tests:
+    name: rust tests + embedding quarantine
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: enforce per-crate unsafe ceilings
-        run: bash .claude/hooks/unsafe-budget.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: workspace unit + integration tests
+        run: cargo test --workspace --exclude omnilua --lib --tests
+      - name: omnilua embedding tests (--all-features)
+        run: |
+          cargo test -p omnilua --all-features --lib --tests
+          cargo test -p omnilua --all-features --doc
+      - name: omnilua embedding tests under GC quarantine
+        run: LUA_RS_GC_QUARANTINE=1 cargo test -p omnilua --all-features --lib --tests
+
+  conformance:
+    name: conformance (5.1-5.5 + 5.5 oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug-bin
+      - name: cache Lua 5.5 reference binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            reference/lua-5.5.0/src/lua
+            reference/lua-5.5.0/src/lua-compat-off
+          key: lua55-ref-${{ runner.os }}-${{ hashFiles('reference/lua-5.5.0/src/**') }}
+      - name: build debug binary
+        run: make build setup
+      - name: Lua 5.5 reference build (if not cached)
+        run: LUA55_SKIP_IF_PRESENT=1 bash harness/build_lua55_compat_off.sh
+      - name: Lua 5.4 official suite
+        run: ./harness/run_official_all.sh --version 5.4
+      - name: Lua 5.5 snippet oracle
+        run: ./specs/oracle/check.sh 5.5
+      - name: Lua 5.5 official suite
+        run: ./harness/run_official_all.sh --version 5.5
+      - name: Lua 5.1-5.3 official suites (passing baseline)
+        run: |
+          ./harness/run_official_all.sh --version 5.3 --skip db
+          ./harness/run_official_all.sh --version 5.2 --skip all,files,strings
+          ./harness/run_official_all.sh --version 5.1 --skip all,big,main
+
+  gc-quarantine:
+    name: gc rooting battery (quarantine)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: debug-bin
+      - name: GC rooting battery (canaries + full 5.4 + 5.5 core)
+        run: bash harness/asan-stress.sh --quarantine-only
+      - name: upload quarantine failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gc-quarantine-evidence
+          path: harness/evidence/rooting-battery
+          if-no-files-found: ignore
+
+  conformance-release:
+    name: release conformance + vm hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: build release binary
+        run: cargo build --release --bin omnilua
+      - name: Lua 5.4 official suite (release)
+        run: LUA_RS_BIN="$PWD/target/release/omnilua" ./harness/run_official_all.sh --version 5.4
+      - name: Lua 5.5 official suite (release)
+        run: LUA_RS_BIN="$PWD/target/release/omnilua" ./harness/run_official_all.sh --version 5.5
+      - name: VM codegen and GC pacing hygiene
+        run: LUA_RS_BIN="$PWD/target/release/omnilua" ./harness/check_vm_hygiene.sh

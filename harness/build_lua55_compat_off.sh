@@ -4,10 +4,25 @@
 
 set -euo pipefail
 
+SKIP_IF_PRESENT="${LUA55_SKIP_IF_PRESENT:-0}"
+for arg in "$@"; do
+    case "$arg" in
+        --if-missing) SKIP_IF_PRESENT=1 ;;
+        *) echo "[err] unknown arg: $arg" >&2; exit 2 ;;
+    esac
+done
+
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SRC="$ROOT/reference/lua-5.5.0/src"
 CONF="$SRC/luaconf.h"
 BACKUP="$SRC/luaconf.h.compat-backup"
+
+if [ "$SKIP_IF_PRESENT" = "1" ] && [ -x "$SRC/lua" ] && [ -x "$SRC/lua-compat-off" ]; then
+    echo "Lua 5.5 reference binaries already present; skipping rebuild"
+    exit 0
+fi
+
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 
 make_target() {
     if [ -n "${LUA_REF_TARGET:-}" ]; then
@@ -37,11 +52,11 @@ make -C "$SRC" clean
 cp "$CONF" "$BACKUP"
 LC_ALL=C perl -0pi -e 's/\n#define LUA_COMPAT_GLOBAL\n/\n#undef LUA_COMPAT_GLOBAL\n/' "$CONF"
 
-make -C "$SRC" "$TARGET"
+make -C "$SRC" -j"$JOBS" "$TARGET"
 cp "$SRC/lua" "$SRC/lua-compat-off"
 
 restore_conf
 trap - EXIT
 
 make -C "$SRC" clean
-make -C "$SRC" "$TARGET"
+make -C "$SRC" -j"$JOBS" "$TARGET"

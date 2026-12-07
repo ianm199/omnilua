@@ -3099,7 +3099,16 @@ impl LuaState {
     /// returns `false` for C frames identically to the pre-flatten fallback,
     /// without needing a frame-kind branch — that is the whole point of T2-C2.
     #[inline(always)]
-    pub fn ci_trap(&mut self, idx: CallInfoIdx) -> bool {
+    pub fn ci_trap(&self, idx: CallInfoIdx) -> bool {
+        if self.hookmask != 0 {
+            self.ci_trap_slow(idx)
+        } else {
+            false
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn ci_trap_slow(&self, idx: CallInfoIdx) -> bool {
         self.call_info[idx.as_usize()].trap()
     }
     #[inline(always)]
@@ -4184,11 +4193,15 @@ impl LuaState {
     ///
     /// The C function reads `L->ci` directly, so the `_idx` argument is unused;
     /// the VM passes its locally tracked `ci` for symmetry with `trace_exec`.
+    #[cold]
+    #[inline(never)]
     pub fn trace_call(&mut self, _idx: CallInfoIdx) -> Result<bool, LuaError> {
         Ok(crate::debug::trace_call(self)? != 0)
     }
     /// returning `bool` for the trap flag. `_idx` is unused for the same reason
     /// as `trace_call`; `pc` is the 0-based index of the next instruction.
+    #[cold]
+    #[inline(never)]
     pub fn trace_exec(&mut self, _idx: CallInfoIdx, pc: u32) -> Result<bool, LuaError> {
         Ok(crate::debug::trace_exec(self, pc)? != 0)
     }

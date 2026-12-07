@@ -2354,10 +2354,16 @@ fn exec_getvarg(state: &mut LuaState, ci: CallInfoIdx, base: StackIdx, i: Instru
 #[inline(always)]
 #[allow(unsafe_code)]
 fn pc_read(pc: *const Instruction) -> Instruction {
-    // SAFETY: `verify_proto` guarantees every reachable PC (including two-word
-    // operands and jump targets) lies inside `cl.proto.code`, which is frozen
-    // inside `GcRef<LuaProto>` for the entire frame lifetime.
-    unsafe { *pc }
+    // SAFETY: `verify_proto` guarantees every reachable PC lies inside
+    // `cl.proto.code`, and every instruction has opcode `0..=85`.
+    unsafe {
+        let inst = *pc;
+        debug_assert!((inst.raw() & 0x7F) <= 85);
+        if (inst.raw() & 0x7F) > 85 {
+            core::hint::unreachable_unchecked();
+        }
+        inst
+    }
 }
 
 /// Read a constant from a verified `k_ptr` pointer.
@@ -3245,7 +3251,9 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         let miss_val = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
                             (*reg_ref(base_ptr, a), *key)
                         {
-                            match tbl.try_update_nonnil_short_str(&s, rc_v) {
+                            match tbl.try_set_short_str_fast(&s, rc_v, || {
+                                tbl.0.color() != lua_gc::Color::Black && !tbl.0.age().is_old()
+                            }) {
                                 Ok(()) => {
                                     if rc_v.is_collectable() {
                                         state.gc_table_barrier_back(&tbl, &rc_v);
@@ -3359,6 +3367,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 + *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =
                                     (number_value_ref(v1), number_value_ref(v2))
@@ -3379,6 +3392,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 - *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =
                                     (number_value_ref(v1), number_value_ref(v2))
@@ -3398,6 +3416,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 let res = intop_mul(*i1, *i2);
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 * *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
                             }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =
@@ -3583,6 +3606,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 + *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =
                                     (number_value_ref(v1), number_value_ref(v2))
@@ -3603,6 +3631,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 - *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =
                                     (number_value_ref(v1), number_value_ref(v2))
@@ -3622,6 +3655,11 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 let res = intop_mul(*i1, *i2);
                                 pc = pc.wrapping_add(1);
                                 *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 * *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
                             }
                             (v1, v2) => {
                                 if let (Some(n1), Some(n2)) =

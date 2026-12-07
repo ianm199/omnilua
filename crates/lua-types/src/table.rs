@@ -339,9 +339,23 @@ impl TableNode {
     }
 }
 
-#[inline]
 fn lua_string_content_eq(a: &GcRef<LuaString>, b: &GcRef<LuaString>) -> bool {
-    GcRef::ptr_eq(a, b) || (a.hash() == b.hash() && a.as_bytes() == b.as_bytes())
+    GcRef::ptr_eq(a, b) || (a.hash() == b.hash() && lua_string_bytes_eq_cold(a, b))
+}
+
+#[inline(always)]
+fn lua_string_content_eq_with_hash(
+    a: &GcRef<LuaString>,
+    b: &GcRef<LuaString>,
+    b_hash: u32,
+) -> bool {
+    GcRef::ptr_eq(a, b) || (a.hash() == b_hash && lua_string_bytes_eq_cold(a, b))
+}
+
+#[cold]
+#[inline(never)]
+fn lua_string_bytes_eq_cold(a: &GcRef<LuaString>, b: &GcRef<LuaString>) -> bool {
+    a.as_bytes() == b.as_bytes()
 }
 
 /// Outcome of [`LuaTable::try_insert_absent_short_str`], telling the VM whether a
@@ -439,9 +453,9 @@ fn frexp(x: f64) -> (f64, i32) {
 // ── TableInner ─────────────────────────────────────────────────────────────────
 
 const NODE_POOL_MAX_LSIZE: usize = 3; // power-of-two lengths 1, 2, 4, 8
-const NODE_POOL_CAP: usize = 8192;
+const NODE_POOL_CAP: usize = 16384;
 const ARRAY_POOL_MAX_LEN: usize = 8; // exact lengths 1..=8
-const ARRAY_POOL_CAP: usize = 2048;
+const ARRAY_POOL_CAP: usize = 8192;
 
 thread_local! {
     static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> =
@@ -1314,22 +1328,19 @@ impl TableInner {
     /// [`TableSlotRef`] enum; only when the key falls through to the
     /// hash part do we walk the chain. Equivalent in observable
     /// behaviour to `slot_value(get_int_slot(key))`.
-    #[inline]
+    #[inline(always)]
     fn get_int_value(&self, key: i64) -> LuaValue {
-        let alimit = self.alimit as u64;
-        let uk = key as u64;
-        if uk.wrapping_sub(1) < alimit {
-            return self.array[(key - 1) as usize].clone();
+        let idx = (key as u64).wrapping_sub(1) as usize;
+        if let Some(slot) = self.array.get(idx) {
+            return slot.clone();
         }
         self.get_int_value_cold(key)
     }
 
     #[inline(always)]
     fn get_int_into(&self, key: i64, dst: &mut LuaValue) -> bool {
-        let alimit = self.alimit as u64;
-        let uk = key as u64;
-        if uk.wrapping_sub(1) < alimit {
-            let slot = &self.array[(key - 1) as usize];
+        let idx = (key as u64).wrapping_sub(1) as usize;
+        if let Some(slot) = self.array.get(idx) {
             if matches!(slot, LuaValue::Nil) {
                 return false;
             }
@@ -1347,27 +1358,24 @@ impl TableInner {
     #[cold]
     #[inline(never)]
     fn get_int_value_cold(&self, key: i64) -> LuaValue {
-        let alimit = self.alimit as u64;
-        let uk = key as u64;
-        if !self.is_real_asize() && alimit > 0 {
-            let masked = (uk.wrapping_sub(1)) & !(alimit.wrapping_sub(1));
-            if masked < alimit {
-                return self.array[(key - 1) as usize].clone();
-            }
-        }
-        if self.is_dummy() {
+        let nodes = &*self.node;
+        let len = nodes.len();
+        if len == 0 {
             return LuaValue::Nil;
         }
-        let mut n = self.hash_idx_for_int(key);
+        let mask = len - 1;
+        let modulo = mask | 1;
+        let mut n = ((key as u64 as usize) % modulo) & mask;
         loop {
-            if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                return self.node[n].value();
+            let node = &nodes[n];
+            if node.key_is_int() && node.key_int() == key {
+                return node.value();
             }
-            let nx = self.node[n].next;
+            let nx = node.next;
             if nx == 0 {
                 break;
             }
-            n = (n as isize + nx as isize) as usize;
+            n = n.wrapping_add_signed(nx as isize) & mask;
         }
         LuaValue::Nil
     }
@@ -1529,53 +1537,110 @@ impl TableInner {
         value: LuaValue,
     ) -> Result<(), LuaValue> {
         debug_assert!(key.is_short());
-        if self.is_dummy() {
+        let nodes = &mut *self.node;
+        let len = nodes.len();
+        if len == 0 {
             return Err(value);
         }
-        let mut n = self.hashpow2_idx(key.hash());
+        let mask = len - 1;
+        let kh = key.hash();
+        let mut n = (kh as usize) & mask;
         loop {
-            if let Some(ks) = self.node[n].key_short_str() {
-                if lua_string_content_eq(&ks, key) {
-                    self.node[n].set_value(value);
+            let node = &mut nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if lua_string_content_eq_with_hash(&ks, key, kh) {
+                    node.set_value(value);
                     return Ok(());
                 }
             }
-            let nx = self.node[n].next;
+            let nx = node.next;
             if nx == 0 {
                 return Err(value);
             }
-            n = (n as isize + nx as isize) as usize;
+            n = n.wrapping_add_signed(nx as isize) & mask;
         }
     }
 
     #[inline(always)]
     fn try_update_int(&mut self, key: i64, value: LuaValue) -> Result<(), LuaValue> {
-        let alimit = self.alimit as u64;
-        let uk = key as u64;
-        if uk.wrapping_sub(1) < alimit {
-            self.array[(key - 1) as usize] = value;
+        let idx = (key as u64).wrapping_sub(1) as usize;
+        if let Some(slot) = self.array.get_mut(idx) {
+            *slot = value;
             return Ok(());
         }
-        if !self.is_real_asize() && alimit > 0 {
-            let masked = (uk.wrapping_sub(1)) & !(alimit.wrapping_sub(1));
-            if masked < alimit {
-                self.array[(key - 1) as usize] = value;
-                return Ok(());
-            }
-        }
-        if !self.is_dummy() {
-            let mut n = self.hash_idx_for_int(key);
+        let nodes = &mut *self.node;
+        let len = nodes.len();
+        if len != 0 {
+            let mask = len - 1;
+            let modulo = mask | 1;
+            let mut n = ((key as u64 as usize) % modulo) & mask;
             loop {
-                if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                    self.node[n].set_value(value);
+                let node = &mut nodes[n];
+                if node.key_is_int() && node.key_int() == key {
+                    node.set_value(value);
                     return Ok(());
                 }
-                let nx = self.node[n].next;
+                let nx = node.next;
                 if nx == 0 {
                     break;
                 }
-                n = (n as isize + nx as isize) as usize;
+                n = n.wrapping_add_signed(nx as isize) & mask;
             }
+        }
+        Err(value)
+    }
+
+    #[inline(always)]
+    fn try_set_short_str_fast(
+        &mut self,
+        key: &GcRef<LuaString>,
+        value: LuaValue,
+        can_insert_empty: impl FnOnce() -> bool,
+    ) -> Result<(), LuaValue> {
+        debug_assert!(key.is_short());
+        let arr_len = self.array.len();
+        let nodes = &mut *self.node;
+        let len = nodes.len();
+        if len == 0 {
+            return Err(value);
+        }
+        let mask = len - 1;
+        let kh = key.hash();
+        let mp = (kh as usize) & mask;
+        let node = &mut nodes[mp];
+        if let Some(ks) = node.key_short_str() {
+            if lua_string_content_eq_with_hash(&ks, key, kh) {
+                if node.val_is_nil() {
+                    return Err(value);
+                }
+                node.set_value(value);
+                return Ok(());
+            }
+        } else if node.key_is_nil()
+            && node.next == 0
+            && !matches!(value, LuaValue::Nil)
+            && arr_len + len < TOTAL_GROW_CAP
+            && can_insert_empty()
+        {
+            node.set_short_str_key(*key);
+            node.set_value(value);
+            return Ok(());
+        }
+        let mut nx = node.next;
+        let mut n = mp;
+        while nx != 0 {
+            n = n.wrapping_add_signed(nx as isize) & mask;
+            let node = &mut nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if lua_string_content_eq_with_hash(&ks, key, kh) {
+                    if node.val_is_nil() {
+                        return Err(value);
+                    }
+                    node.set_value(value);
+                    return Ok(());
+                }
+            }
+            nx = node.next;
         }
         Err(value)
     }
@@ -1587,121 +1652,121 @@ impl TableInner {
         value: LuaValue,
     ) -> Result<(), LuaValue> {
         debug_assert!(key.is_short());
-        if self.is_dummy() {
+        let nodes = &mut *self.node;
+        let len = nodes.len();
+        if len == 0 {
             return Err(value);
         }
-        let mut n = self.hashpow2_idx(key.hash());
+        let mask = len - 1;
+        let kh = key.hash();
+        let mut n = (kh as usize) & mask;
         loop {
-            if let Some(ks) = self.node[n].key_short_str() {
-                if lua_string_content_eq(&ks, key) {
-                    if self.node[n].val_is_nil() {
+            let node = &mut nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if lua_string_content_eq_with_hash(&ks, key, kh) {
+                    if node.val_is_nil() {
                         return Err(value);
                     }
-                    self.node[n].set_value(value);
+                    node.set_value(value);
                     return Ok(());
                 }
             }
-            let nx = self.node[n].next;
+            let nx = node.next;
             if nx == 0 {
                 return Err(value);
             }
-            n = (n as isize + nx as isize) as usize;
+            n = n.wrapping_add_signed(nx as isize) & mask;
         }
     }
 
     #[inline(always)]
     fn try_update_nonnil_int(&mut self, key: i64, value: LuaValue) -> Result<(), LuaValue> {
-        let alimit = self.alimit as u64;
-        let uk = key as u64;
-        if uk.wrapping_sub(1) < alimit {
-            let slot = &mut self.array[(key - 1) as usize];
+        let idx = (key as u64).wrapping_sub(1) as usize;
+        if let Some(slot) = self.array.get_mut(idx) {
             if matches!(slot, LuaValue::Nil) {
                 return Err(value);
             }
             *slot = value;
             return Ok(());
         }
-        if !self.is_real_asize() && alimit > 0 {
-            let masked = (uk.wrapping_sub(1)) & !(alimit.wrapping_sub(1));
-            if masked < alimit {
-                let slot = &mut self.array[(key - 1) as usize];
-                if matches!(slot, LuaValue::Nil) {
-                    return Err(value);
-                }
-                *slot = value;
-                return Ok(());
-            }
-        }
-        if !self.is_dummy() {
-            let mut n = self.hash_idx_for_int(key);
+        let nodes = &mut *self.node;
+        let len = nodes.len();
+        if len != 0 {
+            let mask = len - 1;
+            let modulo = mask | 1;
+            let mut n = ((key as u64 as usize) % modulo) & mask;
             loop {
-                if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                    if self.node[n].val_is_nil() {
+                let node = &mut nodes[n];
+                if node.key_is_int() && node.key_int() == key {
+                    if node.val_is_nil() {
                         return Err(value);
                     }
-                    self.node[n].set_value(value);
+                    node.set_value(value);
                     return Ok(());
                 }
-                let nx = self.node[n].next;
+                let nx = node.next;
                 if nx == 0 {
                     break;
                 }
-                n = (n as isize + nx as isize) as usize;
+                n = n.wrapping_add_signed(nx as isize) & mask;
             }
         }
         Err(value)
     }
 
-    /// Read a short-string key directly to a [`LuaValue`], mirroring the
-    /// shape of [`Self::get_int_value`]: a single hash-chain walk that
-    /// produces the slot's value without constructing an intermediate
-    /// [`TableSlotRef`] enum. Short strings are interned, so pointer
-    /// equality wins almost every comparison; the byte-equality fallback
-    /// handles the rare cross-interning-table path. Callers must ensure
-    /// `key.is_short()` before dispatching here.
     #[inline(always)]
     fn get_str_into(&self, key: &GcRef<LuaString>, dst: &mut LuaValue) -> bool {
         debug_assert!(key.is_short());
-        if self.is_dummy() {
+        let nodes = &*self.node;
+        let len = nodes.len();
+        if len == 0 {
             return false;
         }
-        let mut n = self.hashpow2_idx(key.hash());
+        let mask = len - 1;
+        let kh = key.hash();
+        let mut n = (kh as usize) & mask;
         loop {
-            if let Some(ks) = self.node[n].key_short_str() {
-                if lua_string_content_eq(&ks, key) {
-                    if self.node[n].val_is_nil() {
+            let node = &nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if lua_string_content_eq_with_hash(&ks, key, kh) {
+                    if node.val_is_nil() {
                         return false;
                     }
-                    *dst = self.node[n].value.load();
+                    *dst = node.value.load();
                     return true;
                 }
             }
-            let nx = self.node[n].next;
+            let nx = node.next;
             if nx == 0 {
                 return false;
             }
-            n = (n as isize + nx as isize) as usize;
+            n = n.wrapping_add_signed(nx as isize) & mask;
         }
     }
 
     #[inline]
     fn get_str_value(&self, key: &GcRef<LuaString>) -> LuaValue {
         debug_assert!(key.is_short());
-        if self.is_dummy() {
+        let nodes = &*self.node;
+        let len = nodes.len();
+        if len == 0 {
             return LuaValue::Nil;
         }
-        let mut n = self.hashpow2_idx(key.hash());
+        let mask = len - 1;
+        let kh = key.hash();
+        let mut n = (kh as usize) & mask;
         loop {
-            if let Some(ks) = self.node[n].key_short_str() {
-                if lua_string_content_eq(&ks, key) {
-                    return self.node[n].value();
+            let node = &nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if lua_string_content_eq_with_hash(&ks, key, kh) {
+                    return node.value();
                 }
             }
-            let nx = self.node[n].next;
+            let nx = node.next;
             if nx == 0 {
                 return LuaValue::Nil;
             }
-            n = (n as isize + nx as isize) as usize;
+            n = n.wrapping_add_signed(nx as isize) & mask;
         }
     }
 
@@ -2435,6 +2500,24 @@ impl LuaTable {
     pub fn try_update_int(&self, k: i64, v: LuaValue) -> Result<(), LuaValue> {
         let mut inner = self.inner.borrow_mut();
         inner.try_update_int(k, v)
+    }
+
+    /// Update an existing non-nil short-string slot, or insert directly into
+    /// an empty main-position slot when `is_young_white()` and `!has_metatable()`.
+    /// Both guards are evaluated lazily only on an empty main-position slot so
+    /// updates to existing keys pay zero metatable or GC-header checks.
+    #[inline(always)]
+    pub fn try_set_short_str_fast(
+        &self,
+        k: &GcRef<LuaString>,
+        v: LuaValue,
+        is_young_white: impl FnOnce() -> bool,
+    ) -> Result<(), LuaValue> {
+        if !k.is_short() {
+            return Err(v);
+        }
+        let mut inner = self.inner.borrow_mut();
+        inner.try_set_short_str_fast(k, v, || !self.has_metatable() && is_young_white())
     }
 
     /// Overwrite an existing non-nil short-string slot in one borrow so

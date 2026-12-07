@@ -1619,7 +1619,7 @@ const GC_MIN_THRESHOLD: usize = 1024 * 1024;
 const FREELIST_ALIGN: usize = 8;
 const FREELIST_MAX_SIZE: usize = 128;
 const FREELIST_BUCKETS: usize = (FREELIST_MAX_SIZE / FREELIST_ALIGN) + 1;
-const FREELIST_BUCKET_CAP: u16 = 4096;
+const FREELIST_BUCKET_CAP: u16 = 16384;
 
 pub struct Heap {
     /// Head of the singly-linked allgc list (heap-owned objects not currently

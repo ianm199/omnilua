@@ -2251,6 +2251,11 @@ pub struct LuaState {
     /// [`LuaState::global_mut`] methods rather than a raw field.
     pub(crate) global: Rc<RefCell<GlobalState>>,
 
+    /// Direct handle to the VM's GC heap, cached from `GlobalState::heap` so
+    /// hot allocation and buffer-accounting paths avoid both TLS lookup and
+    /// `GlobalState` `RefCell` borrows.
+    pub(crate) heap: Rc<lua_gc::Heap>,
+
     // ── Hooks ──
 
     pub hook: Option<Box<dyn FnMut(&mut LuaState, &crate::debug::LuaDebug)>>,
@@ -2632,24 +2637,32 @@ impl LuaState {
     }
 
     /// Create a new empty table and register it with the GC.
+    #[inline(never)]
     pub fn new_table(&mut self) -> GcRef<LuaTable> {
         self.mark_gc_check_needed();
-        GcRef::new(LuaTable::placeholder())
+        match GcRef::try_new_on_init::<std::convert::Infallible>(&self.heap, |slot| {
+            slot.write(LuaTable::placeholder());
+            Ok(0)
+        }) {
+            Ok(t) => t,
+            Err(never) => match never {},
+        }
     }
 
     /// Create a fresh table with pre-sized array/hash parts.
     ///
-    /// mirrors the `luaH_new` + `luaH_resize` pair in one call so we don't
-    /// pay an extra resize path for hot construction sites.
+    /// Allocates the GC box first and constructs the table directly into it so
+    /// no intermediate stack copy or resize pass runs.
+    #[inline(never)]
     pub fn new_table_with_sizes(
         &mut self,
         array_size: u32,
         hash_size: u32,
     ) -> Result<GcRef<LuaTable>, LuaError> {
         self.mark_gc_check_needed();
-        let t = GcRef::new(LuaTable::placeholder());
-        self.table_resize(&t, array_size as usize, hash_size as usize)?;
-        Ok(t)
+        GcRef::try_new_on_init(&self.heap, |slot| {
+            LuaTable::init_with_sizes(slot, array_size, hash_size)
+        })
     }
 
     /// Intern a byte string in the global string pool.
@@ -2674,15 +2687,17 @@ impl LuaState {
                     return Ok(existing);
                 }
             }
-            let new_ref = GcRef::new(LuaString::from_slice(bytes));
-            new_ref.account_buffer(new_ref.buffer_bytes() as isize);
+            let s = LuaString::from_slice(bytes);
+            let extra = s.buffer_bytes();
+            let new_ref = GcRef::new_on_with_extra(&self.heap, s, extra);
             self.global_mut().interned_lt.insert(new_ref.clone());
             self.mark_gc_check_needed();
             Ok(new_ref)
         } else {
             self.mark_gc_check_needed();
-            let new_ref = GcRef::new(LuaString::from_slice(bytes));
-            new_ref.account_buffer(new_ref.buffer_bytes() as isize);
+            let s = LuaString::from_slice(bytes);
+            let extra = s.buffer_bytes();
+            let new_ref = GcRef::new_on_with_extra(&self.heap, s, extra);
             Ok(new_ref)
         }
     }
@@ -3296,22 +3311,22 @@ impl LuaState {
             upvals.push(std::cell::Cell::new(self.new_upval_closed(LuaValue::Nil)));
         }
         let upvals = upvals.into_boxed_slice();
-        let closure = GcRef::new(LuaClosureLua { proto, upvals });
-        closure.account_buffer(closure.buffer_bytes() as isize);
-        closure
+        let cl = LuaClosureLua { proto, upvals };
+        let extra = cl.buffer_bytes();
+        GcRef::new_on_with_extra(&self.heap, cl, extra)
     }
 
     /// Allocate a closed upvalue holding the given value.
     pub fn new_upval_closed(&mut self, v: LuaValue) -> GcRef<UpVal> {
         self.mark_gc_check_needed();
-        GcRef::new(UpVal::closed(v))
+        GcRef::new_on(&self.heap, UpVal::closed(v))
     }
 
     /// Allocate an open upvalue referring to a thread's stack slot.
     pub fn new_upval_open(&mut self, thread_id: u64, level: StackIdx) -> GcRef<UpVal> {
         self.mark_gc_check_needed();
         self.legacy_open_upval_touched.set(true);
-        GcRef::new(UpVal::open(thread_id, level))
+        GcRef::new_on(&self.heap, UpVal::open(thread_id, level))
     }
     /// Mirrors `luaS_newlstr`: short strings are interned globally so equal
     /// content shares a single TString; long strings (> LUAI_MAXSHORTLEN = 40)
@@ -3451,11 +3466,12 @@ impl LuaState {
         // the closure directly rather than through `state.new_lclosure`,
         // which would fill fresh Nil upvals and drop the captured bindings.
         self.mark_gc_check_needed();
-        let new_cl = GcRef::new(LuaClosureLua {
+        let cl = LuaClosureLua {
             proto: child_proto.clone(),
             upvals: upvals.into_boxed_slice(),
-        });
-        new_cl.account_buffer(new_cl.buffer_bytes() as isize);
+        };
+        let extra = cl.buffer_bytes();
+        let new_cl = GcRef::new_on_with_extra(&self.heap, cl, extra);
         if cache_enabled {
             *child_proto.cache.borrow_mut() = Some(new_cl.clone());
         }
@@ -6257,6 +6273,7 @@ pub fn new_thread(state: &mut LuaState, initial_body: Option<LuaValue>) -> Resul
         legacy_open_upval_touched: std::cell::Cell::new(false),
         tbclist: Vec::new(),
         global: global_rc.clone(),
+        heap: global_rc.borrow().heap.clone(),
         hook: None,
         hookmask: 0,
         basehookcount: 0,
@@ -6535,6 +6552,7 @@ pub fn new_state() -> Option<LuaState> {
         legacy_open_upval_touched: std::cell::Cell::new(false),
         tbclist: Vec::new(),
         global: global_rc.clone(),
+        heap: global_rc.borrow().heap.clone(),
         hook: None,
         hookmask: 0,
         basehookcount: 0,

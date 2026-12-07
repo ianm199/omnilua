@@ -1491,6 +1491,13 @@ impl StepBudget {
 /// over-collection guard while letting honest pressure drive the threshold.
 const GC_MIN_THRESHOLD: usize = 1024 * 1024;
 
+/// Size-class freelist parameters for single-threaded `GcBox` reuse.
+/// Buckets cover 8-byte aligned sizes from 8..=128 bytes.
+const FREELIST_ALIGN: usize = 8;
+const FREELIST_MAX_SIZE: usize = 128;
+const FREELIST_BUCKETS: usize = (FREELIST_MAX_SIZE / FREELIST_ALIGN) + 1;
+const FREELIST_BUCKET_CAP: u16 = 4096;
+
 pub struct Heap {
     /// Head of the singly-linked allgc list (heap-owned objects not currently
     /// registered for finalization).
@@ -1659,6 +1666,12 @@ pub struct Heap {
     /// handles, so they never root the userdata; dead ones are pruned by
     /// [`scan_v51_finalizable`](Self::scan_v51_finalizable).
     v51_udata_roster: RefCell<Vec<std::rc::Rc<dyn Udata51Probe>>>,
+    /// Intrusive per-size-class freelists for recycled `GcBox` allocations
+    /// (`align == 8`, `size <= 128`, `size % 8 == 0`). Each freed block stores
+    /// the next `*mut u8` pointer in its first word. Drained in `drop_all`.
+    freelist_heads: [Cell<*mut u8>; FREELIST_BUCKETS],
+    /// Current entry count per freelist bucket, capped at `FREELIST_BUCKET_CAP`.
+    freelist_counts: [Cell<u16>; FREELIST_BUCKETS],
 }
 
 impl Heap {
@@ -1730,6 +1743,8 @@ impl Heap {
             marker_pool: RefCell::new(None),
             sweep_prev_next: Cell::new(None),
             v51_udata_roster: RefCell::new(Vec::new()),
+            freelist_heads: std::array::from_fn(|_| Cell::new(std::ptr::null_mut())),
+            freelist_counts: std::array::from_fn(|_| Cell::new(0)),
         })
     }
 
@@ -1801,40 +1816,159 @@ impl Heap {
     /// it is trying to allocate. Re-entrant allocation from a destructor
     /// *during* the drain sees `tearing_down` set and is allowed through,
     /// because drain-until-stable frees whatever it allocates on a later pass.
+    #[cold]
+    #[inline(never)]
+    fn panic_closed(&self) -> ! {
+        panic!("allocation into a closed heap — a HeapGuard outlived close()");
+    }
+
     fn assert_open(&self) {
         if self.closed.get() && !self.tearing_down.get() {
-            panic!("allocation into a closed heap — a HeapGuard outlived close()");
+            self.panic_closed();
+        }
+    }
+
+    #[inline]
+    fn alloc_and_init_box<T, E>(
+        &self,
+        white: Color,
+        flags: u8,
+        next: Option<NonNull<GcBox<dyn Trace>>>,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<(NonNull<GcBox<T>>, usize), E> {
+        let layout = std::alloc::Layout::new::<GcBox<T>>();
+        struct RawAllocGuard {
+            raw: *mut u8,
+            layout: std::alloc::Layout,
+        }
+        impl Drop for RawAllocGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.raw` was allocated with `self.layout` by the global allocator.
+                unsafe { std::alloc::dealloc(self.raw, self.layout) };
+            }
+        }
+        // SAFETY: `GcBox<T>` is non-zero-sized (`GcHeader` is 16/24 bytes).
+        // When `layout` matches a freelist size class (compile-time constant
+        // per `T`), we pop a recycled block whose first word holds the next
+        // link; otherwise we allocate fresh from the global allocator.
+        // `RawAllocGuard` frees raw storage if `init` returns `Err` or unwinds;
+        // both fields are initialized before `forget(guard)`.
+        unsafe {
+            let raw = if layout.align() == FREELIST_ALIGN
+                && layout.size() >= std::mem::size_of::<*mut u8>()
+                && layout.size() <= FREELIST_MAX_SIZE
+                && (layout.size() % FREELIST_ALIGN) == 0
+            {
+                let bucket = layout.size() / FREELIST_ALIGN;
+                let head = self.freelist_heads[bucket].get();
+                if !head.is_null() {
+                    let next_free = *(head as *const *mut u8);
+                    self.freelist_heads[bucket].set(next_free);
+                    self.freelist_counts[bucket]
+                        .set(self.freelist_counts[bucket].get().saturating_sub(1));
+                    head
+                } else {
+                    let p = std::alloc::alloc(layout);
+                    if p.is_null() {
+                        std::alloc::handle_alloc_error(layout);
+                    }
+                    p
+                }
+            } else {
+                let p = std::alloc::alloc(layout);
+                if p.is_null() {
+                    std::alloc::handle_alloc_error(layout);
+                }
+                p
+            };
+            let guard = RawAllocGuard { raw, layout };
+            let box_ptr = raw as *mut GcBox<T>;
+            let val_slot = &mut *(std::ptr::addr_of_mut!((*box_ptr).value)
+                as *mut std::mem::MaybeUninit<T>);
+            let extra_bytes = init(val_slot)?;
+            let size = std::mem::size_of::<GcBox<T>>().saturating_add(extra_bytes);
+            std::ptr::addr_of_mut!((*box_ptr).header).write(GcHeader {
+                color: Cell::new(white),
+                age: Cell::new(GcAge::New),
+                flags: Cell::new(flags),
+                size: Cell::new(size.min(u32::MAX as usize) as u32),
+                next: Cell::new(next),
+            });
+            std::mem::forget(guard);
+            Ok((NonNull::new_unchecked(box_ptr), size))
         }
     }
 
     /// Allocate a new `GcBox<T>` and prepend it to the allgc chain. While
     /// [`is_bootstrapping`](Self::is_bootstrapping) is true, delegates to
     /// [`allocate_uncollected`](Self::allocate_uncollected) instead.
+    #[inline(never)]
     pub fn allocate<T: Trace + 'static>(&self, value: T) -> Gc<T> {
-        self.assert_open();
-        if self.is_bootstrapping() {
-            return self.allocate_uncollected(value);
+        self.allocate_with_extra(value, 0)
+    }
+
+    /// Allocate a new `GcBox<T>` and charge `extra_bytes` of pre-allocated
+    /// owned buffers against the pacer in one step.
+    #[inline(never)]
+    pub fn allocate_with_extra<T: Trace + 'static>(&self, value: T, extra_bytes: usize) -> Gc<T> {
+        match self.try_allocate_init::<T, std::convert::Infallible>(|slot| {
+            slot.write(value);
+            Ok(extra_bytes)
+        }) {
+            Ok(gc) => gc,
+            Err(never) => match never {},
         }
-        let size = std::mem::size_of::<GcBox<T>>();
-        let boxed = Box::new(GcBox {
-            header: GcHeader::new_white(
-                size,
-                self.current_white.get(),
-                HDR_COLLECTED | HDR_HEAP_OWNED,
-            ),
-            value,
-        });
-        boxed.header.next.set(self.head.get());
-        let raw: *mut GcBox<T> = Box::into_raw(boxed);
-        let ptr: NonNull<GcBox<T>> = NonNull::new(raw).expect("Box::into_raw is non-null");
+    }
+
+    /// Allocate a `GcBox<T>` and construct `T` directly into the heap slot via
+    /// `init`, avoiding stack staging copies. `init` returns any extra backing
+    /// buffer bytes to charge alongside `size_of::<GcBox<T>>()`.
+    #[inline]
+    pub fn try_allocate_init<T: Trace + 'static, E>(
+        &self,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<Gc<T>, E> {
+        if self.closed.get() && !self.tearing_down.get() {
+            self.panic_closed();
+        }
+        if self.is_bootstrapping() {
+            return self.try_allocate_uncollected_init(init);
+        }
+        let (ptr, size) = self.alloc_and_init_box(
+            self.current_white.get(),
+            HDR_COLLECTED | HDR_HEAP_OWNED,
+            self.head.get(),
+            init,
+        )?;
         let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
         self.head.set(Some(dyn_ptr));
         self.bytes.set(self.bytes.get() + size);
         self.objects.set(self.objects.get() + 1);
-        Gc {
+        Ok(Gc {
             ptr,
             _marker: PhantomData,
-        }
+        })
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn try_allocate_uncollected_init<T: Trace + 'static, E>(
+        &self,
+        init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
+    ) -> Result<Gc<T>, E> {
+        self.assert_open();
+        let (ptr, _) = self.alloc_and_init_box(
+            self.current_white.get(),
+            HDR_HEAP_OWNED,
+            self.uncollected.get(),
+            init,
+        )?;
+        let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
+        self.uncollected.set(Some(dyn_ptr));
+        Ok(Gc {
+            ptr,
+            _marker: PhantomData,
+        })
     }
 
     /// Allocate a `GcBox<T>` owned by this heap but linked onto neither
@@ -1847,6 +1981,8 @@ impl Heap {
     /// Does not charge `bytes`/`objects` — those drive collection pacing and
     /// diagnostics for the collectable set; an object that sweep never visits
     /// would inflate them permanently.
+    #[cold]
+    #[inline(never)]
     pub fn allocate_uncollected<T: Trace + 'static>(&self, value: T) -> Gc<T> {
         self.assert_open();
         let size = std::mem::size_of::<GcBox<T>>();
@@ -2048,10 +2184,30 @@ impl Heap {
             self.quarantined.set(Some(ptr));
         } else {
             // SAFETY: the caller unlinked `ptr` from its owner list, so no
-            // heap chain reaches it; only stale (buggy) GcRefs could. This
-            // is the sole runtime free of a GcBox.
+            // heap chain reaches it. We drop `GcBox<dyn Trace>` in place and
+            // either recycle the raw storage onto the matching size-class
+            // freelist or deallocate it through the global allocator.
             unsafe {
-                let _ = Box::from_raw(ptr.as_ptr());
+                let layout = std::alloc::Layout::for_value(ptr.as_ref());
+                std::ptr::drop_in_place(ptr.as_ptr());
+                let raw = ptr.as_ptr() as *mut u8;
+                if layout.align() == FREELIST_ALIGN
+                    && layout.size() >= std::mem::size_of::<*mut u8>()
+                    && layout.size() <= FREELIST_MAX_SIZE
+                    && (layout.size() % FREELIST_ALIGN) == 0
+                {
+                    let bucket = layout.size() / FREELIST_ALIGN;
+                    let count = self.freelist_counts[bucket].get();
+                    if count < FREELIST_BUCKET_CAP {
+                        *(raw as *mut *mut u8) = self.freelist_heads[bucket].get();
+                        self.freelist_heads[bucket].set(raw);
+                        self.freelist_counts[bucket].set(count + 1);
+                    } else {
+                        std::alloc::dealloc(raw, layout);
+                    }
+                } else {
+                    std::alloc::dealloc(raw, layout);
+                }
             }
         }
     }
@@ -3395,10 +3551,34 @@ impl Heap {
             }
         }
 
+        self.drain_freelists();
         self.allocation_tokens.borrow_mut().clear();
         self.allocation_token_count.set(0);
         self.bytes.set(0);
         self.objects.set(0);
+    }
+
+    fn drain_freelists(&self) {
+        for bucket in 1..FREELIST_BUCKETS {
+            let mut cursor = self.freelist_heads[bucket].replace(std::ptr::null_mut());
+            self.freelist_counts[bucket].set(0);
+            if cursor.is_null() {
+                continue;
+            }
+            let layout =
+                std::alloc::Layout::from_size_align(bucket * FREELIST_ALIGN, FREELIST_ALIGN)
+                    .expect("valid freelist layout");
+            // SAFETY: every block on `freelist_heads[bucket]` was allocated with
+            // `layout` from the global allocator and its first word holds the
+            // next freelist pointer.
+            unsafe {
+                while !cursor.is_null() {
+                    let next = *(cursor as *const *mut u8);
+                    std::alloc::dealloc(cursor, layout);
+                    cursor = next;
+                }
+            }
+        }
     }
 
     /// Free every box on one owner list, returning whether any box was freed.

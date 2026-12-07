@@ -624,11 +624,10 @@ pub fn arith_unm(state: &mut LuaState) -> Result<usize, LuaError> {
 // §4  Pattern-matching engine
 // ────────────────────────────────────────────────────────────────────────────
 
-/// Return `true` if `c` belongs to the character class `cl` (a `%x` letter).
-///
 #[inline(always)]
-fn match_class(c: u8, cl: u8) -> bool {
-    let res = match cl.to_ascii_lowercase() {
+const fn match_class_const(c: u8, cl: u8) -> bool {
+    let lower = cl.to_ascii_lowercase();
+    let res = match lower {
         b'a' => c.is_ascii_alphabetic(),
         b'c' => c.is_ascii_control(),
         b'd' => c.is_ascii_digit(),
@@ -647,6 +646,145 @@ fn match_class(c: u8, cl: u8) -> bool {
     } else {
         !res
     }
+}
+
+const fn make_class_bitmap(cl: u8) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    let mut c = 0usize;
+    while c < 256 {
+        if match_class_const(c as u8, cl) {
+            bits[c >> 6] |= 1u64 << (c & 63);
+        }
+        c += 1;
+    }
+    bits
+}
+
+const CLASS_BITMAPS: [[u64; 4]; 26] = [
+    make_class_bitmap(b'a'),
+    make_class_bitmap(b'b'),
+    make_class_bitmap(b'c'),
+    make_class_bitmap(b'd'),
+    make_class_bitmap(b'e'),
+    make_class_bitmap(b'f'),
+    make_class_bitmap(b'g'),
+    make_class_bitmap(b'h'),
+    make_class_bitmap(b'i'),
+    make_class_bitmap(b'j'),
+    make_class_bitmap(b'k'),
+    make_class_bitmap(b'l'),
+    make_class_bitmap(b'm'),
+    make_class_bitmap(b'n'),
+    make_class_bitmap(b'o'),
+    make_class_bitmap(b'p'),
+    make_class_bitmap(b'q'),
+    make_class_bitmap(b'r'),
+    make_class_bitmap(b's'),
+    make_class_bitmap(b't'),
+    make_class_bitmap(b'u'),
+    make_class_bitmap(b'v'),
+    make_class_bitmap(b'w'),
+    make_class_bitmap(b'x'),
+    make_class_bitmap(b'y'),
+    make_class_bitmap(b'z'),
+];
+
+#[inline(always)]
+fn class_bitmap(cl: u8) -> [u64; 4] {
+    match cl {
+        b'a' | b'c' | b'd' | b'g' | b'l' | b'p' | b's' | b'u' | b'w' | b'x' | b'z' => {
+            CLASS_BITMAPS[(cl - b'a') as usize]
+        }
+        b'A' | b'C' | b'D' | b'G' | b'L' | b'P' | b'S' | b'U' | b'W' | b'X' | b'Z' => {
+            let b = CLASS_BITMAPS[(cl - b'A') as usize];
+            [!b[0], !b[1], !b[2], !b[3]]
+        }
+        _ => {
+            let mut b = [0u64; 4];
+            b[(cl >> 6) as usize] = 1u64 << (cl & 63);
+            b
+        }
+    }
+}
+
+#[inline(always)]
+fn bitmap_contains(bits: &[u64; 4], c: u8) -> bool {
+    (bits[(c >> 6) as usize] >> (c & 63)) & 1 != 0
+}
+
+#[inline]
+fn build_bracket_bitmap(pat: &[u8], mut p: usize, ec: usize) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    let negated = if p + 1 < pat.len() && pat[p + 1] == b'^' {
+        p += 1;
+        true
+    } else {
+        false
+    };
+    p += 1;
+    while p < ec {
+        if pat[p] == L_ESC {
+            p += 1;
+            if p < ec {
+                let cb = class_bitmap(pat[p]);
+                bits[0] |= cb[0];
+                bits[1] |= cb[1];
+                bits[2] |= cb[2];
+                bits[3] |= cb[3];
+            }
+        } else if p + 1 < ec && pat[p + 1] == b'-' && p + 2 < ec {
+            let lo = pat[p];
+            p += 2;
+            let hi = pat[p];
+            if lo <= hi {
+                for b in lo..=hi {
+                    bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+                }
+            }
+        } else {
+            let b = pat[p];
+            bits[(b >> 6) as usize] |= 1u64 << (b & 63);
+        }
+        p += 1;
+    }
+    if negated {
+        bits[0] = !bits[0];
+        bits[1] = !bits[1];
+        bits[2] = !bits[2];
+        bits[3] = !bits[3];
+    }
+    bits
+}
+
+#[inline]
+fn bracket_class_end(pat: &[u8], p: usize) -> Option<usize> {
+    if pat.get(p) != Some(&b'[') {
+        return None;
+    }
+    let mut q = p + 1;
+    if q < pat.len() && pat[q] == b'^' {
+        q += 1;
+    }
+    loop {
+        if q >= pat.len() {
+            return None;
+        }
+        let ch = pat[q];
+        q += 1;
+        if ch == L_ESC && q < pat.len() {
+            q += 1;
+        }
+        if q < pat.len() && pat[q] == b']' {
+            return Some(q + 1);
+        }
+    }
+}
+
+/// Return `true` if `c` belongs to the character class `cl` (a `%x` letter).
+///
+#[inline(always)]
+fn match_class(c: u8, cl: u8) -> bool {
+    match_class_const(c, cl)
 }
 
 /// Match character `c` against a bracket class `[p .. ec-1]`.
@@ -798,6 +936,21 @@ fn matchbalance(ms: &MatchState, s: usize, p: usize) -> Result<Option<usize>, Lu
     Ok(None)
 }
 
+#[inline]
+fn max_expand_bracket(pat: &[u8], rest: &[u8], p: usize, ep: usize) -> usize {
+    if ep == p + 4 && pat[p + 1] == b'^' && pat[p + 2] != L_ESC {
+        let stop = pat[p + 2];
+        rest.iter().position(|&b| b == stop).unwrap_or(rest.len())
+    } else {
+        let bits = build_bracket_bitmap(pat, p, ep - 1);
+        let mut n = 0usize;
+        while n < rest.len() && bitmap_contains(&bits, rest[n]) {
+            n += 1;
+        }
+        n
+    }
+}
+
 /// Greedy match: match as many as possible, then try the rest of the pattern.
 ///
 fn max_expand(
@@ -806,10 +959,26 @@ fn max_expand(
     p: usize,
     ep: usize,
 ) -> Result<Option<usize>, LuaError> {
-    let mut count: isize = 0;
-    while singlematch(ms, s + count as usize, p, ep) {
-        count += 1;
-    }
+    let rest = &ms.src[s..];
+    let mut count: isize = match ms.pat[p] {
+        b'.' => rest.len() as isize,
+        L_ESC => {
+            let bits = class_bitmap(ms.pat[p + 1]);
+            let mut n = 0usize;
+            while n < rest.len() && bitmap_contains(&bits, rest[n]) {
+                n += 1;
+            }
+            n as isize
+        }
+        b'[' => max_expand_bracket(ms.pat, rest, p, ep) as isize,
+        pc => {
+            let mut n = 0usize;
+            while n < rest.len() && rest[n] == pc {
+                n += 1;
+            }
+            n as isize
+        }
+    };
     while count >= 0 {
         let res = match_pat(ms, s + count as usize, ep + 1)?;
         if res.is_some() {
@@ -1234,12 +1403,41 @@ fn str_find_aux(state: &mut LuaState, find: bool) -> Result<usize, LuaError> {
             return Ok(2);
         }
     } else {
-        let step_limit = state.sandbox_match_step_limit();
-        let bound_depth = matcher_bounds_depth(state.global().lua_version);
-        let mut ms = MatchState::new(s, p, step_limit, bound_depth);
+        let (sandbox_active, step_limit, bound_depth) = {
+            let g = state.global();
+            let active = g.sandbox.interval.get() != 0;
+            let limit = if active && g.sandbox.instr_limited.get() {
+                g.sandbox.instr_remaining.get()
+            } else {
+                0
+            };
+            (active, limit, matcher_bounds_depth(g.lua_version))
+        };
         let anchor = p.first() == Some(&b'^');
         let p_slice = if anchor { &p[1..] } else { p };
-        ms.pat = p_slice;
+
+        if !sandbox_active
+            && !anchor
+            && p_slice.first() == Some(&b'[')
+            && bracket_class_end(p_slice, 0) == Some(p_slice.len())
+        {
+            let bits = build_bracket_bitmap(p_slice, 0, p_slice.len() - 1);
+            if let Some(off) = s[init..].iter().position(|&b| bitmap_contains(&bits, b)) {
+                let abs = init + off;
+                if find {
+                    state.push(LuaValue::Int((abs + 1) as i64));
+                    state.push(LuaValue::Int((abs + 1) as i64));
+                    return Ok(2);
+                } else {
+                    state.push_bytes(&s[abs..abs + 1])?;
+                    return Ok(1);
+                }
+            }
+            state.push(LuaValue::Nil);
+            return Ok(1);
+        }
+
+        let mut ms = MatchState::new(s, p_slice, step_limit, bound_depth);
         let start_byte = if anchor {
             None
         } else {
@@ -1266,8 +1464,10 @@ fn str_find_aux(state: &mut LuaState, find: bool) -> Result<usize, LuaError> {
             s1 += 1;
         }
 
-        if let Some(err) = state.sandbox_charge(ms.steps) {
-            return Err(err);
+        if sandbox_active {
+            if let Some(err) = state.sandbox_charge(ms.steps) {
+                return Err(err);
+            }
         }
 
         if let Some(res) = matched {
@@ -1587,10 +1787,32 @@ pub fn str_gsub(state: &mut LuaState) -> Result<usize, LuaError> {
     let anchor = pat.first() == Some(&b'^');
     let pat_slice = if anchor { &pat[1..] } else { pat };
 
-    let version = state.global().lua_version;
+    let (version, sandbox_active, step_limit) = {
+        let g = state.global();
+        let active = g.sandbox.interval.get() != 0;
+        let limit = if active && g.sandbox.instr_limited.get() {
+            g.sandbox.instr_remaining.get()
+        } else {
+            0
+        };
+        (g.lua_version, active, limit)
+    };
     let dedup = matcher_dedups_empty_match(version);
 
-    let step_limit = state.sandbox_match_step_limit();
+    if !sandbox_active
+        && !anchor
+        && max_s > 0
+        && pat_slice.first() == Some(&b'[')
+        && bracket_class_end(pat_slice, 0) == Some(pat_slice.len())
+    {
+        let bits = build_bracket_bitmap(pat_slice, 0, pat_slice.len() - 1);
+        if !src.iter().any(|&b| bitmap_contains(&bits, b)) {
+            state.push_value_at(1)?;
+            state.push(LuaValue::Int(0));
+            return Ok(2);
+        }
+    }
+
     let mut ms = MatchState::new(src, pat_slice, step_limit, matcher_bounds_depth(version));
     let start_byte = if anchor {
         None

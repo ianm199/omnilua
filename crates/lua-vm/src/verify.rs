@@ -100,6 +100,28 @@ const OP_ERRNNIL: u32 = 83;
 const OP_VARARGPACK: u32 = 84;
 const OP_GETVARG: u32 = 85;
 
+// Quickened / fused internal opcodes written only into `LuaProto::exec_code`.
+pub(crate) const QOP_FORLOOP_54: u32 = 86;
+pub(crate) const QOP_MOVE_CALL: u32 = 87;
+pub(crate) const QOP_MOVE_FORLOOP: u32 = 88;
+pub(crate) const QOP_SETFIELD_FORLOOP: u32 = 89;
+pub(crate) const QOP_SETI_FORLOOP: u32 = 90;
+pub(crate) const QOP_GETUPVAL_ADDI_CALL: u32 = 91;
+pub(crate) const QOP_GETUPVAL_ADDI_SETUPVAL: u32 = 92;
+pub(crate) const QOP_GETUPVAL_RET1: u32 = 93;
+pub(crate) const QOP_GETFIELD_RET1: u32 = 94;
+pub(crate) const QOP_ADD_RET1: u32 = 95;
+pub(crate) const QOP_ADDI_JMP: u32 = 96;
+pub(crate) const QOP_SELF_CALL: u32 = 97;
+pub(crate) const QOP_SELF_LOADI_CALL: u32 = 98;
+pub(crate) const QOP_ADD_FF: u32 = 99;
+pub(crate) const QOP_SUB_FF: u32 = 100;
+pub(crate) const QOP_MUL_FF: u32 = 101;
+pub(crate) const QOP_MULK_FF: u32 = 102;
+pub(crate) const QOP_MUL_ADD_FF: u32 = 103;
+pub(crate) const QOP_MUL_SUB_FF: u32 = 104;
+pub(crate) const MAX_EXEC_OP: u32 = 104;
+
 #[inline(always)]
 pub(crate) fn verified_mode_bit(vm_flags: u8) -> u8 {
     if (vm_flags & VM_FLAG_TFOR_55) != 0 {
@@ -500,7 +522,301 @@ pub(crate) fn verify_proto(proto: &GcRef<LuaProto>, vm_flags: u8) -> Result<(), 
     }
 
     LuaProto::mark_verified(proto, mode_bit);
+    build_exec_code(proto, mode_bit, legacy_for);
     Ok(())
+}
+
+#[inline(always)]
+fn with_op(inst: Instruction, new_op: u32) -> Instruction {
+    Instruction::new((inst.raw() & !0x7F) | new_op)
+}
+
+/// Build the 1-to-1 quickened instruction stream for hookless execution.
+/// Every fused opcode keeps the following instructions intact so any slow-path
+/// fallback or branch landing on a trailing instruction executes faithfully.
+fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
+    let code = &proto.code;
+    let len = code.len();
+    let mut is_target = vec![false; len];
+
+    for (idx, &inst) in code.iter().enumerate() {
+        let op = inst.raw() & 0x7F;
+        match op {
+            OP_JMP => {
+                if let Some(t) = (idx + 1).checked_add_signed(inst.arg_s_j() as isize) {
+                    if t < len {
+                        is_target[t] = true;
+                    }
+                }
+            }
+            OP_EQ | OP_LT | OP_LE | OP_EQK | OP_EQI | OP_LTI | OP_LEI | OP_GTI | OP_GEI
+            | OP_TEST | OP_TESTSET | OP_LFALSESKIP => {
+                if idx + 2 < len {
+                    is_target[idx + 2] = true;
+                }
+            }
+            OP_FORPREP => {
+                let t = idx + 1 + (inst.arg_bx() as usize) + usize::from(!legacy_for);
+                if t < len {
+                    is_target[t] = true;
+                }
+            }
+            OP_FORLOOP | OP_TFORLOOP => {
+                let bx = inst.arg_bx() as usize;
+                if bx <= idx + 1 {
+                    is_target[idx + 1 - bx] = true;
+                }
+            }
+            OP_TFORPREP => {
+                let t = idx + 1 + (inst.arg_bx() as usize);
+                if t < len {
+                    is_target[t] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Lightweight float-register hint pass for Float-first arithmetic quickening.
+    // Even if a register later holds a non-float at runtime, QOP_*_FF still
+    // checks tags and falls back to Int / mixed-number semantics faithfully.
+    let mut float_reg = [false; 256];
+    for &inst in code {
+        let op = inst.raw() & 0x7F;
+        let a = (inst.arg_a() as usize) & 0xFF;
+        match op {
+            OP_LOADF | OP_DIV | OP_DIVK | OP_POW | OP_POWK => {
+                float_reg[a] = true;
+            }
+            OP_LOADK => {
+                if matches!(proto.k[inst.arg_bx() as usize], lua_types::value::LuaValue::Float(_))
+                {
+                    float_reg[a] = true;
+                }
+            }
+            OP_MOVE => {
+                let b = (inst.arg_b() as usize) & 0xFF;
+                if float_reg[b] {
+                    float_reg[a] = true;
+                }
+            }
+            OP_ADDK | OP_SUBK | OP_MULK => {
+                let b = (inst.arg_b() as usize) & 0xFF;
+                if float_reg[b]
+                    || matches!(proto.k[inst.arg_c() as usize], lua_types::value::LuaValue::Float(_))
+                {
+                    float_reg[a] = true;
+                }
+            }
+            OP_ADD | OP_SUB | OP_MUL => {
+                let b = (inst.arg_b() as usize) & 0xFF;
+                let c = (inst.arg_c() as usize) & 0xFF;
+                if float_reg[b] || float_reg[c] {
+                    float_reg[a] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut exec = code.clone();
+    let mut idx = 0usize;
+    while idx < len {
+        let i0 = code[idx];
+        let op0 = i0.raw() & 0x7F;
+
+        if !legacy_for && op0 == OP_FORLOOP {
+            exec[idx] = with_op(i0, QOP_FORLOOP_54);
+            idx += 1;
+            continue;
+        }
+
+        if idx + 1 < len && !is_target[idx + 1] {
+            let i1 = code[idx + 1];
+            let op1 = i1.raw() & 0x7F;
+
+            // MOVE ra rb ; CALL ra 1 c  (0-arg local call)
+            if op0 == OP_MOVE && op1 == OP_CALL && i1.arg_a() == i0.arg_a() && i1.arg_b() == 1 {
+                exec[idx] = with_op(i0, QOP_MOVE_CALL);
+                idx += 2;
+                continue;
+            }
+            // <op> ; FORLOOP (5.4/5.5 numeric loop tail)
+            if !legacy_for && op1 == OP_FORLOOP {
+                let fused = match op0 {
+                    OP_MOVE => Some(QOP_MOVE_FORLOOP),
+                    OP_SETFIELD => Some(QOP_SETFIELD_FORLOOP),
+                    OP_SETI => Some(QOP_SETI_FORLOOP),
+                    _ => None,
+                };
+                if let Some(qop) = fused {
+                    exec[idx] = with_op(i0, qop);
+                    exec[idx + 1] = with_op(i1, QOP_FORLOOP_54);
+                    idx += 2;
+                    continue;
+                }
+            }
+            // GETUPVAL ra uv ; RETURN1 ra
+            if op0 == OP_GETUPVAL && op1 == OP_RETURN1 && i1.arg_a() == i0.arg_a() {
+                exec[idx] = with_op(i0, QOP_GETUPVAL_RET1);
+                idx += 2;
+                continue;
+            }
+            // GETFIELD ra rb kc ; RETURN1 ra
+            if op0 == OP_GETFIELD && op1 == OP_RETURN1 && i1.arg_a() == i0.arg_a() {
+                exec[idx] = with_op(i0, QOP_GETFIELD_RET1);
+                idx += 2;
+                continue;
+            }
+            // SELF ra rb kc ; CALL ra 2 c  (0 extra args: obj:m(), short-string constant key)
+            if op0 == OP_SELF
+                && i0.test_k()
+                && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Str(s) if s.is_short())
+                && op1 == OP_CALL
+                && i1.arg_a() == i0.arg_a()
+                && i1.arg_b() == 2
+            {
+                exec[idx] = with_op(i0, QOP_SELF_CALL);
+                idx += 2;
+                continue;
+            }
+
+            if idx + 2 < len && !is_target[idx + 2] {
+                let i2 = code[idx + 2];
+                let op2 = i2.raw() & 0x7F;
+
+                // GETUPVAL ra uv ; ADDI ... ; MMBINI ; CALL / SETUPVAL
+                if idx + 3 < len
+                    && !is_target[idx + 3]
+                    && op0 == OP_GETUPVAL
+                    && op1 == OP_ADDI
+                    && op2 == OP_MMBINI
+                {
+                    let i3 = code[idx + 3];
+                    let op3 = i3.raw() & 0x7F;
+                    if op3 == OP_CALL
+                        && i3.arg_a() == i0.arg_a()
+                        && i3.arg_b() == 2
+                        && i1.arg_a() == i0.arg_a() + 1
+                    {
+                        exec[idx] = with_op(i0, QOP_GETUPVAL_ADDI_CALL);
+                        idx += 4;
+                        continue;
+                    }
+                    if op3 == OP_SETUPVAL
+                        && i1.arg_a() == i0.arg_a()
+                        && i1.arg_b() == i0.arg_a()
+                        && i3.arg_a() == i0.arg_a()
+                        && i3.arg_b() == i0.arg_b()
+                    {
+                        exec[idx] = with_op(i0, QOP_GETUPVAL_ADDI_SETUPVAL);
+                        idx += 4;
+                        continue;
+                    }
+                }
+                // MUL a b c ; MMBIN ; ADD/SUB a2 b2 c2 ; MMBIN (float-typed FMA-style fusion)
+                if idx + 3 < len
+                    && !is_target[idx + 3]
+                    && op0 == OP_MUL
+                    && op1 == OP_MMBIN
+                    && (op2 == OP_ADD || op2 == OP_SUB)
+                    && (code[idx + 3].raw() & 0x7F) == OP_MMBIN
+                    && float_reg[(i0.arg_b() as usize) & 0xFF]
+                    && float_reg[(i0.arg_c() as usize) & 0xFF]
+                    && float_reg[(i2.arg_b() as usize) & 0xFF]
+                    && float_reg[(i2.arg_c() as usize) & 0xFF]
+                {
+                    exec[idx] = with_op(
+                        i0,
+                        if op2 == OP_ADD {
+                            QOP_MUL_ADD_FF
+                        } else {
+                            QOP_MUL_SUB_FF
+                        },
+                    );
+                    exec[idx + 2] = with_op(
+                        i2,
+                        if op2 == OP_ADD {
+                            QOP_ADD_FF
+                        } else {
+                            QOP_SUB_FF
+                        },
+                    );
+                    idx += 4;
+                    continue;
+                }
+                // ADD ra rb rc ; MMBIN ; RETURN1 ra
+                if op0 == OP_ADD && op1 == OP_MMBIN && op2 == OP_RETURN1 && i2.arg_a() == i0.arg_a()
+                {
+                    exec[idx] = with_op(i0, QOP_ADD_RET1);
+                    idx += 3;
+                    continue;
+                }
+                // ADDI ra rb sc ; MMBINI ; JMP sj
+                if op0 == OP_ADDI && op1 == OP_MMBINI && op2 == OP_JMP {
+                    exec[idx] = with_op(i0, QOP_ADDI_JMP);
+                    idx += 3;
+                    continue;
+                }
+                // SELF ra rb kc ; LOADI (ra+2) sbx ; CALL ra 3 c  (1 int-imm arg: obj:m(1))
+                if op0 == OP_SELF
+                    && i0.test_k()
+                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Str(s) if s.is_short())
+                    && op1 == OP_LOADI
+                    && op2 == OP_CALL
+                    && i1.arg_a() == i0.arg_a() + 2
+                    && i2.arg_a() == i0.arg_a()
+                    && i2.arg_b() == 3
+                {
+                    exec[idx] = with_op(i0, QOP_SELF_LOADI_CALL);
+                    idx += 3;
+                    continue;
+                }
+            }
+        }
+
+        // Float-first arithmetic quickening for float-typed expressions.
+        match op0 {
+            OP_ADD => {
+                if float_reg[(i0.arg_b() as usize) & 0xFF]
+                    && float_reg[(i0.arg_c() as usize) & 0xFF]
+                {
+                    exec[idx] = with_op(i0, QOP_ADD_FF);
+                }
+            }
+            OP_SUB => {
+                if float_reg[(i0.arg_b() as usize) & 0xFF]
+                    && float_reg[(i0.arg_c() as usize) & 0xFF]
+                {
+                    exec[idx] = with_op(i0, QOP_SUB_FF);
+                }
+            }
+            OP_MUL => {
+                if float_reg[(i0.arg_b() as usize) & 0xFF]
+                    && float_reg[(i0.arg_c() as usize) & 0xFF]
+                {
+                    exec[idx] = with_op(i0, QOP_MUL_FF);
+                }
+            }
+            OP_MULK => {
+                if float_reg[(i0.arg_b() as usize) & 0xFF]
+                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Float(_))
+                {
+                    exec[idx] = with_op(i0, QOP_MULK_FF);
+                }
+            }
+            _ => {}
+        }
+
+        // Skip over two-word EXTRAARG payloads so they are never examined as heads.
+        if matches!(op0, OP_LOADKX | OP_NEWTABLE) || (op0 == OP_SETLIST && i0.test_k()) {
+            idx += 2;
+        } else {
+            idx += 1;
+        }
+    }
+
+    LuaProto::set_exec_code(proto, mode_bit, exec.into_boxed_slice());
 }
 
 /// Recursively verify a prototype tree (used by `undump` at load time).
@@ -633,5 +949,38 @@ mod tests {
         ];
         let p = GcRef::new(p);
         assert!(verify_proto(&p, 0).is_ok());
+    }
+
+    #[test]
+    fn quickening_preserves_length_and_skips_jump_targets() {
+        let state = crate::state::new_state().unwrap();
+        let _guard = lua_gc::HeapGuard::push(&state.heap);
+        let mut p = LuaProto::placeholder();
+        p.maxstacksize = 6;
+        p.upvalues.push(UpvalDesc {
+            name: None,
+            instack: true,
+            idx: 0,
+            kind: 0,
+        });
+        // JMP to pc 2 lands on RETURN1, preventing GETUPVAL+RETURN1 fusion at pc 1.
+        // At pc 3..5 (no jump target on pc 4), GETUPVAL+RETURN1 fuses to QOP_GETUPVAL_RET1.
+        p.code = vec![
+            sj(OP_JMP, 1),                      // pc 0 -> target pc 2
+            abc(OP_GETUPVAL, 0, 0, 0, false),   // pc 1 (must NOT fuse: pc 2 is a jump target)
+            abc(OP_RETURN1, 0, 0, 0, false),    // pc 2
+            abc(OP_GETUPVAL, 1, 0, 0, false),   // pc 3 (fuses with pc 4)
+            abc(OP_RETURN1, 1, 0, 0, false),    // pc 4
+        ];
+        let p = GcRef::new(p);
+        assert!(verify_proto(&p, 0).is_ok());
+        let exec = p.exec_code_slice().expect("exec_code must be built");
+        assert_eq!(exec.len(), p.code.len());
+        let ops: Vec<u32> = exec.iter().map(|i| i.raw() & 0x7F).collect();
+        assert_eq!(ops[0], OP_JMP);
+        assert_eq!(ops[1], OP_GETUPVAL);
+        assert_eq!(ops[2], OP_RETURN1);
+        assert_eq!(ops[3], QOP_GETUPVAL_RET1);
+        assert_eq!(ops[4], OP_RETURN1);
     }
 }

@@ -79,6 +79,11 @@ pub const TOTAL_GROW_CAP: usize = 1usize << 24;
 
 const WEAK_KEYS: u8 = 1 << 0;
 const WEAK_VALUES: u8 = 1 << 1;
+const WEAK_MASK: u8 = WEAK_KEYS | WEAK_VALUES;
+/// Bit 2 of `weak_mode`: caches that `self["__index"]` is `self` itself
+/// (the standard Lua OOP pattern `Class.__index = Class`). Cleared on any
+/// string-key mutation or weak pruning of this table.
+const INDEX_IS_SELF: u8 = 1 << 2;
 
 // ── TableFlags ─────────────────────────────────────────────────────────────────
 
@@ -2430,6 +2435,9 @@ impl LuaTable {
                 return;
             }
         }
+        if matches!(k, LuaValue::Str(_)) {
+            self.clear_index_self();
+        }
         let mut inner = self.inner.borrow_mut();
         let _ = inner.set(&k, v);
     }
@@ -2473,6 +2481,7 @@ impl LuaTable {
         if !k.is_short() {
             return Err(v);
         }
+        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
         inner.try_update_short_str(k, v)
     }
@@ -2485,6 +2494,7 @@ impl LuaTable {
         k: GcRef<LuaString>,
         v: &LuaValue,
     ) -> Result<ShortStrSetOutcome, LuaError> {
+        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
         if k.is_short() {
             inner.insert_absent_short_str(k, v)
@@ -2516,6 +2526,7 @@ impl LuaTable {
         if !k.is_short() {
             return Err(v);
         }
+        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
         inner.try_set_short_str_fast(k, v, || !self.has_metatable() && is_young_white())
     }
@@ -2531,6 +2542,7 @@ impl LuaTable {
         if !k.is_short() {
             return Err(v);
         }
+        self.clear_index_self();
         let mut inner = self.inner.borrow_mut();
         inner.try_update_nonnil_short_str(k, v)
     }
@@ -2548,6 +2560,9 @@ impl LuaTable {
     #[cold]
     #[inline(never)]
     fn try_raw_set_generic(&self, k: LuaValue, v: LuaValue) -> Result<(), LuaError> {
+        if matches!(k, LuaValue::Str(_)) {
+            self.clear_index_self();
+        }
         let mut inner = self.inner.borrow_mut();
         if inner.array.len() + inner.node.len() >= TOTAL_GROW_CAP
             && matches!(inner.get_slot(&k), TableSlotRef::Absent)
@@ -2735,12 +2750,32 @@ impl LuaTable {
     /// cell again.
     pub fn set_metatable(&self, mt: Option<GcRef<LuaTable>>) {
         let mode = mt.as_ref().map(|t| extract_weak_mode(t)).unwrap_or(0);
-        self.weak_mode.set(mode);
+        let kept = self.weak_mode.get() & INDEX_IS_SELF;
+        self.weak_mode.set(kept | mode);
         self.metatable.set(mt);
     }
 
+    #[inline(always)]
     pub fn weak_mode(&self) -> u8 {
-        self.weak_mode.get()
+        self.weak_mode.get() & WEAK_MASK
+    }
+
+    #[inline(always)]
+    pub fn is_index_self(&self) -> bool {
+        (self.weak_mode.get() & INDEX_IS_SELF) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_index_self(&self) {
+        self.weak_mode.set(self.weak_mode.get() | INDEX_IS_SELF);
+    }
+
+    #[inline(always)]
+    fn clear_index_self(&self) {
+        let m = self.weak_mode.get();
+        if (m & INDEX_IS_SELF) != 0 {
+            self.weak_mode.set(m & !INDEX_IS_SELF);
+        }
     }
 
     /// Implements Lua's `next(t, k)`.
@@ -2869,10 +2904,11 @@ impl LuaTable {
         is_key_reachable: &dyn Fn(&LuaValue) -> bool,
         is_value_reachable: &dyn Fn(&LuaValue) -> bool,
     ) -> Vec<LuaValue> {
-        let mode = self.weak_mode.get();
+        let mode = self.weak_mode();
         if mode == 0 {
             return Vec::new();
         }
+        self.clear_index_self();
         let weak_k = (mode & WEAK_KEYS) != 0;
         let weak_v = (mode & WEAK_VALUES) != 0;
         let mut to_mark: Vec<LuaValue> = Vec::new();

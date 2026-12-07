@@ -418,8 +418,42 @@ fn randomize_pivot(state: &LuaState) -> u32 {
     (mixed as u32) ^ (mixed as u32).wrapping_shr(16)
 }
 
+#[inline(always)]
+fn sort_get_i(
+    state: &mut LuaState,
+    plain_tbl: Option<GcRef<LuaTable>>,
+    idx: IdxT,
+) -> Result<(), LuaError> {
+    if let Some(tbl) = plain_tbl {
+        if !tbl.has_metatable() {
+            let v = tbl.get_int(idx as i64);
+            state.push(v);
+            return Ok(());
+        }
+    }
+    state.table_get_i(1, idx as i64)?;
+    Ok(())
+}
+
 /// Sets `table[i]` and `table[j]` respectively (table is at stack position 1).
-fn set2(state: &mut LuaState, i: IdxT, j: IdxT) -> Result<(), LuaError> {
+#[inline(always)]
+fn set2(
+    state: &mut LuaState,
+    plain_tbl: Option<GcRef<LuaTable>>,
+    i: IdxT,
+    j: IdxT,
+) -> Result<(), LuaError> {
+    if let Some(tbl) = plain_tbl {
+        if !tbl.has_metatable() {
+            let top = state.top.0 as usize;
+            let v1 = state.stack[top - 1].val.load();
+            let v2 = state.stack[top - 2].val.load();
+            state.top = lua_types::StackIdx((top - 2) as u32);
+            raw_set_int(state, tbl, i as i64, v1)?;
+            raw_set_int(state, tbl, j as i64, v2)?;
+            return Ok(());
+        }
+    }
     // First seti pops the stack top; second seti pops the new top.
     state.table_set_i(1, i as i64)?;
     state.table_set_i(1, j as i64)?;
@@ -427,24 +461,33 @@ fn set2(state: &mut LuaState, i: IdxT, j: IdxT) -> Result<(), LuaError> {
 }
 
 /// Compares elements `a` and `b` using the current sort order: either the
-/// `<` operator (if arg 2 is nil) or the user's comparison function at
+/// `<` operator (if `has_comp` is false) or the user's comparison function at
 /// stack position 2.
-///
-/// The offsets `a-1` and `b-2` compensate for the function and first-argument
-/// copies pushed before the respective values: `a-1` accounts for the function
-/// push; `b-2` accounts for both the function push and the copy of `a`.
-fn sort_comp(state: &mut LuaState, a: i32, b: i32) -> Result<bool, LuaError> {
-    if state.type_at(2) == LuaType::Nil {
-        // No user comparator: use the default `<` operator.
+#[inline(always)]
+fn sort_comp(
+    state: &mut LuaState,
+    has_comp: bool,
+    a: i32,
+    b: i32,
+) -> Result<bool, LuaError> {
+    if !has_comp {
         return state.compare(a, b, CompareOp::Lt);
     }
-    // User comparator at stack position 2.
-    state.push_value_at(2)?; // push function
-    state.push_value_at(a - 1)?; // push copy of a (compensate for function push)
-    state.push_value_at(b - 2)?; // push copy of b (compensate for function + a copy)
+    let base = state.call_info[state.ci.as_usize()].func.0 as usize + 1;
+    let top_u = state.top.0 as usize;
+    let call_slot = state.top;
+    let func = state.stack[base + 1].val.load();
+    let va = state.stack[(top_u as isize + a as isize) as usize].val.load();
+    let vb = state.stack[(top_u as isize + b as isize) as usize].val.load();
+    state.push(func);
+    state.push(va);
+    state.push(vb);
     state.call(2, 1)?;
-    let res = state.to_boolean(-1);
-    state.pop_n(1);
+    let res = !matches!(
+        state.stack[call_slot.0 as usize].val,
+        LuaValue::Nil | LuaValue::Bool(false)
+    );
+    state.top = call_slot;
     Ok(res)
 }
 
@@ -454,7 +497,13 @@ fn sort_comp(state: &mut LuaState, a: i32, b: i32) -> Result<bool, LuaError> {
 /// Precondition: `a[lo] <= P == a[up-1] <= a[up]` and `P` is at stack top.
 /// Postcondition: `a[lo..i-1] <= a[i] == P <= a[i+1..up]`; stack is clean.
 /// Returns the final pivot index `i`.
-fn partition(state: &mut LuaState, lo: IdxT, up: IdxT) -> Result<IdxT, LuaError> {
+fn partition(
+    state: &mut LuaState,
+    plain_tbl: Option<GcRef<LuaTable>>,
+    has_comp: bool,
+    lo: IdxT,
+    up: IdxT,
+) -> Result<IdxT, LuaError> {
     let mut i: IdxT = lo;
     let mut j: IdxT = up - 1;
     // Entry: stack top is P (pivot value).
@@ -463,8 +512,8 @@ fn partition(state: &mut LuaState, lo: IdxT, up: IdxT) -> Result<IdxT, LuaError>
         // Stack during i-loop body: P(-2), a[i](-1)
         loop {
             i += 1;
-            state.table_get_i(1, i as i64)?; // push a[i]
-            if !sort_comp(state, -1, -2)? {
+            sort_get_i(state, plain_tbl, i)?; // push a[i]
+            if !sort_comp(state, has_comp, -1, -2)? {
                 // a[i] >= P: leave a[i] on stack and exit
                 break;
             }
@@ -481,8 +530,8 @@ fn partition(state: &mut LuaState, lo: IdxT, up: IdxT) -> Result<IdxT, LuaError>
         loop {
             // wrapping_sub mirrors C's unsigned IdxT behavior for edge cases.
             j = j.wrapping_sub(1);
-            state.table_get_i(1, j as i64)?; // push a[j]
-            if !sort_comp(state, -3, -1)? {
+            sort_get_i(state, plain_tbl, j)?; // push a[j]
+            if !sort_comp(state, has_comp, -3, -1)? {
                 // P >= a[j]: leave a[j] on stack and exit
                 break;
             }
@@ -498,12 +547,12 @@ fn partition(state: &mut LuaState, lo: IdxT, up: IdxT) -> Result<IdxT, LuaError>
         if j < i {
             // No out-of-place elements; finalize: place pivot at position i.
             state.pop_n(1); // pop a[j]; stack: P(-2), a[i](-1)
-            set2(state, up - 1, i)?; // table[up-1] = a[i], table[i] = P; stack clean
+            set2(state, plain_tbl, up - 1, i)?; // table[up-1] = a[i], table[i] = P; stack clean
             return Ok(i);
         }
         // Swap a[i] and a[j] to restore loop invariant.
         // set2: table[i] = a[j] (pops -1), table[j] = a[i] (pops new -1); stack: P(-1)
-        set2(state, i, j)?;
+        set2(state, plain_tbl, i, j)?;
     }
 }
 
@@ -520,16 +569,18 @@ fn choose_pivot(lo: IdxT, up: IdxT, rnd: u32) -> IdxT {
 /// selection when a partition is badly imbalanced.
 fn aux_sort(
     state: &mut LuaState,
+    plain_tbl: Option<GcRef<LuaTable>>,
+    has_comp: bool,
     mut lo: IdxT,
     mut up: IdxT,
     mut rnd: u32,
 ) -> Result<(), LuaError> {
     while lo < up {
         // Step 1: ensure a[lo] <= a[up] (cheap two-element sort)
-        state.table_get_i(1, lo as i64)?; // push a[lo]
-        state.table_get_i(1, up as i64)?; // push a[up]
-        if sort_comp(state, -1, -2)? {
-            set2(state, lo, up)?; // swap so a[lo] <= a[up]
+        sort_get_i(state, plain_tbl, lo)?; // push a[lo]
+        sort_get_i(state, plain_tbl, up)?; // push a[up]
+        if sort_comp(state, has_comp, -1, -2)? {
+            set2(state, plain_tbl, lo, up)?; // swap so a[lo] <= a[up]
         } else {
             state.pop_n(2);
         }
@@ -545,15 +596,15 @@ fn aux_sort(
         };
 
         // Step 3: median-of-three: sort a[lo], a[p], a[up]
-        state.table_get_i(1, p as i64)?; // push a[p]
-        state.table_get_i(1, lo as i64)?; // push a[lo]
-        if sort_comp(state, -2, -1)? {
-            set2(state, p, lo)?; // swap a[p] ↔ a[lo]; stack clean
+        sort_get_i(state, plain_tbl, p)?; // push a[p]
+        sort_get_i(state, plain_tbl, lo)?; // push a[lo]
+        if sort_comp(state, has_comp, -2, -1)? {
+            set2(state, plain_tbl, p, lo)?; // swap a[p] ↔ a[lo]; stack clean
         } else {
             state.pop_n(1); // remove a[lo]; stack: a[p]
-            state.table_get_i(1, up as i64)?; // push a[up]; stack: a[p], a[up]
-            if sort_comp(state, -1, -2)? {
-                set2(state, p, up)?; // swap a[p] ↔ a[up]; stack clean
+            sort_get_i(state, plain_tbl, up)?; // push a[up]; stack: a[p], a[up]
+            if sort_comp(state, has_comp, -1, -2)? {
+                set2(state, plain_tbl, p, up)?; // swap a[p] ↔ a[up]; stack clean
             } else {
                 state.pop_n(2); // remove a[up] and a[p]; stack clean
             }
@@ -564,30 +615,23 @@ fn aux_sort(
         }
 
         // Step 4: move pivot to a[up-1] and call partition.
-        //
-        // Stack evolution:
-        //   table_get_i(p):    a[p]  (-1)
-        //   push_value_at(-1): a[p]  (-2), a[p]_copy  (-1)
-        //   table_get_i(up-1): a[p]  (-3), a[p]_copy  (-2), a[up-1]  (-1)
-        //   set2(p, up-1):     table[p] = a[up-1], table[up-1] = a[p]_copy;
-        //                      stack: a[p] (-1)  ← pivot for partition
-        state.table_get_i(1, p as i64)?;
+        sort_get_i(state, plain_tbl, p)?;
         state.push_value_at(-1)?; // duplicate: two copies of pivot on stack
-        state.table_get_i(1, (up - 1) as i64)?;
-        set2(state, p, up - 1)?;
+        sort_get_i(state, plain_tbl, up - 1)?;
+        set2(state, plain_tbl, p, up - 1)?;
         // One copy of the pivot value remains at the stack top for partition.
 
-        p = partition(state, lo, up)?;
+        p = partition(state, plain_tbl, has_comp, lo, up)?;
         // Stack is clean after partition returns.
 
         // Step 5: recurse on smaller partition; tail-loop on larger.
         let n: IdxT;
         if p - lo < up - p {
-            aux_sort(state, lo, p - 1, rnd)?;
+            aux_sort(state, plain_tbl, has_comp, lo, p - 1, rnd)?;
             n = p - lo;
             lo = p + 1; // tail: sort [p+1 .. up]
         } else {
-            aux_sort(state, p + 1, up, rnd)?;
+            aux_sort(state, plain_tbl, has_comp, p + 1, up, rnd)?;
             n = up - p;
             up = p - 1; // tail: sort [lo .. p-1]
         }
@@ -608,14 +652,23 @@ pub fn sort(state: &mut LuaState) -> Result<usize, LuaError> {
         if !(n < i32::MAX as i64) {
             return Err(lua_vm::debug::arg_error_impl(state, 1, b"array too big"));
         }
-        if !matches!(state.type_at(2), LuaType::None | LuaType::Nil) {
+        let has_comp = !matches!(state.type_at(2), LuaType::None | LuaType::Nil);
+        if has_comp {
             state.check_arg_type(2, LuaType::Function)?;
+        }
+        let plain_tbl = plain_table_at(state, 1);
+        if !has_comp {
+            if let Some(tbl) = plain_tbl {
+                if tbl.try_sort_array_default(n as usize) {
+                    return Ok(0);
+                }
+            }
         }
         // Must go through the public C-API set_top (relative to the call
         // frame); the inherent LuaState::set_top treats its argument as
         // an absolute stack slot and would corrupt the frame.
         lua_vm::api::set_top(state, 2)?;
-        aux_sort(state, 1, n as IdxT, 0)?;
+        aux_sort(state, plain_tbl, has_comp, 1, n as IdxT, 0)?;
     }
     Ok(0)
 }

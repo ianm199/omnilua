@@ -941,6 +941,8 @@ pub(crate) fn forprep_legacy(state: &mut LuaState, ra: StackIdx) -> Result<(), L
 /// to the index and tests against the already-clamped limit; returns `true`
 /// when the loop continues (the caller jumps back to the body). Mirrors 5.3.6
 /// `OP_FORLOOP` — compare-based, no precomputed count.
+#[cold]
+#[inline(never)]
 fn forloop_legacy(state: &mut LuaState, ra: StackIdx) -> bool {
     if let LuaValue::Int(step) = state.get_at(ra + 2) {
         let idx = intop_add(
@@ -1031,9 +1033,19 @@ pub(crate) fn finish_get(
 ) -> Result<(), LuaError> {
     let mut t = t_val.load();
     let mut t_idx = t_idx;
+    let index_name = state.global().tmname[TagMethod::Index as usize];
     for _loop in 0..MAX_TAG_LOOP {
         let tm: LuaValue;
-        if slot_empty && !matches!(t, LuaValue::Table(_)) {
+        if let LuaValue::Table(tbl) = t {
+            tm = match tbl.metatable() {
+                Some(mt) => mt.get_short_str(&index_name),
+                None => LuaValue::Nil,
+            };
+            if matches!(tm, LuaValue::Nil) {
+                state.set_at(result_idx, LuaValue::Nil);
+                return Ok(());
+            }
+        } else if slot_empty {
             tm = state.get_tm_by_obj(&t, TagMethod::Index);
             if matches!(tm, LuaValue::Nil) {
                 return Err(match (t_idx, var_hint) {
@@ -1045,12 +1057,8 @@ pub(crate) fn finish_get(
                 });
             }
         } else {
-            let mt = state.table_metatable(&t);
-            tm = state.fast_tm_table(mt.as_ref(), TagMethod::Index);
-            if matches!(tm, LuaValue::Nil) {
-                state.set_at(result_idx, LuaValue::Nil);
-                return Ok(());
-            }
+            state.set_at(result_idx, LuaValue::Nil);
+            return Ok(());
         }
         if matches!(tm, LuaValue::Function(_)) {
             state.call_tm_res(tm, &t, &key, result_idx)?;
@@ -1058,11 +1066,17 @@ pub(crate) fn finish_get(
         }
         t = tm.load();
         t_idx = None;
-        if let Some(v) = state.fast_get(&t, &key)? {
-            state.set_at(result_idx, v);
-            return Ok(());
+        if let LuaValue::Table(tbl) = t {
+            let v = match &key {
+                LuaValue::Str(s) if s.is_short() => tbl.get_short_str(s),
+                LuaValue::Int(n) => tbl.get_int(*n),
+                _ => tbl.get(&key),
+            };
+            if !matches!(v, LuaValue::Nil) {
+                state.set_at(result_idx, v);
+                return Ok(());
+            }
         }
-        // else: loop — tail-call luaV_finishget
     }
     Err(LuaError::runtime(format_args!(
         "'__index' chain too long; possible loop"
@@ -2167,101 +2181,185 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         }
                     }
                     // ── OP_GETTABUP ──────────────────────────────────────────
-                    //    if (luaV_fastget(..., luaH_getshortstr)) setobj2s(L, ra, slot)
-                    //    else Protect(luaV_finishget(...))
                     raw_op::GETTABUP => {
                         let ra = base + i.arg_a();
                         let b = i.arg_b() as usize;
-                        let k_idx = i.arg_c() as usize;
+                        let key = constants[i.arg_c() as usize];
                         let upval = state.upvalue_get(&cl, b);
-                        let key = constants[k_idx];
-                        match state.fast_get_short_str(&upval, &key)? {
-                            Some(v) => state.set_at(ra, v),
-                            None => {
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                let upval_name: Vec<u8> =
-                                    cl.0.proto
-                                        .upvalues
-                                        .get(b)
-                                        .and_then(|uv| uv.name.as_ref())
-                                        .map(|s| s.as_bytes().to_vec())
-                                        .unwrap_or_else(|| b"?".to_vec());
-                                let hint: Option<(&[u8], &[u8])> = Some((b"upvalue", &upval_name));
-                                finish_get(state, upval, key, ra, true, None, hint)?;
-                                trap = state.ci_trap(ci);
+                        if let (LuaValue::Table(tbl), LuaValue::Str(ks)) = (upval, key) {
+                            let v = tbl.get_short_str(&ks);
+                            if !matches!(v, LuaValue::Nil) {
+                                state.stack[ra.0 as usize].val = v;
+                            } else if let Some(mt) = tbl.metatable() {
+                                let idx_name = state.global().tmname[TagMethod::Index as usize];
+                                if let Some((cur_tbl, _)) = fast_get_short_str_mt(
+                                    idx_name,
+                                    tbl,
+                                    mt,
+                                    &ks,
+                                    &mut state.stack[ra.0 as usize].val,
+                                ) {
+                                    finish_get_upval_slow(
+                                        state,
+                                        &cl,
+                                        b,
+                                        ci,
+                                        pc,
+                                        &mut trap,
+                                        LuaValue::Table(cur_tbl),
+                                        key,
+                                        ra,
+                                    )?;
+                                }
+                            } else {
+                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
+                        } else {
+                            finish_get_upval_slow(
+                                state, &cl, b, ci, pc, &mut trap, upval, key, ra,
+                            )?;
                         }
                     }
                     // ── OP_GETTABLE ──────────────────────────────────────────
-                    //    if (integer key) fastgeti else fastget
                     raw_op::GETTABLE => {
                         let ra = base + i.arg_a();
                         let rb_idx = base + i.arg_b();
-                        let rb_v = state.get_at(rb_idx);
-                        let rc_v = state.get_at(base + i.arg_c());
-                        let fast_result = if let LuaValue::Int(n) = &rc_v {
-                            state.fast_get_int(&rb_v, *n)?
-                        } else {
-                            state.fast_get(&rb_v, &rc_v)?
-                        };
-                        match fast_result {
-                            Some(v) => state.set_at(ra, v),
-                            None => {
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                finish_get(state, rb_v, rc_v, ra, true, Some(rb_idx), None)?;
-                                trap = state.ci_trap(ci);
+                        let rc_idx = base + i.arg_c();
+                        if let LuaValue::Table(tbl) = &state.stack[rb_idx.0 as usize].val {
+                            let tbl = *tbl;
+                            let v = match &state.stack[rc_idx.0 as usize].val {
+                                LuaValue::Int(n) => tbl.get_int(*n),
+                                LuaValue::Str(s) if s.is_short() => tbl.get_short_str(s),
+                                other => tbl.get(other),
+                            };
+                            if !matches!(v, LuaValue::Nil) || !tbl.has_metatable() {
+                                state.stack[ra.0 as usize].val = v;
+                            } else {
+                                let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                                let rc_v = state.stack[rc_idx.0 as usize].val.load();
+                                finish_get_slow(
+                                    state,
+                                    ci,
+                                    pc,
+                                    &mut trap,
+                                    rb_v,
+                                    rc_v,
+                                    ra,
+                                    Some(rb_idx),
+                                )?;
                             }
+                        } else {
+                            let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                            let rc_v = state.stack[rc_idx.0 as usize].val.load();
+                            finish_get_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                rb_v,
+                                rc_v,
+                                ra,
+                                Some(rb_idx),
+                            )?;
                         }
                     }
                     // ── OP_GETI ──────────────────────────────────────────────
-                    //    if (luaV_fastgeti(L, rb, c, slot)) setobj2s(L, ra, slot)
-                    //    else { TValue key; setivalue(&key, c); Protect(finishget) }
                     raw_op::GETI => {
                         let ra = base + i.arg_a();
                         let rb_idx = base + i.arg_b();
-                        let rb_v = state.get_at(rb_idx);
                         let c = i.arg_c() as i64;
-                        match state.fast_get_int(&rb_v, c)? {
-                            Some(v) => state.set_at(ra, v),
-                            None => {
-                                let key = LuaValue::Int(c);
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                finish_get(state, rb_v, key, ra, true, Some(rb_idx), None)?;
-                                trap = state.ci_trap(ci);
+                        if let LuaValue::Table(tbl) = &state.stack[rb_idx.0 as usize].val {
+                            let tbl = *tbl;
+                            let v = tbl.get_int(c);
+                            if !matches!(v, LuaValue::Nil) || !tbl.has_metatable() {
+                                state.stack[ra.0 as usize].val = v;
+                            } else {
+                                let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                                finish_get_slow(
+                                    state,
+                                    ci,
+                                    pc,
+                                    &mut trap,
+                                    rb_v,
+                                    LuaValue::Int(c),
+                                    ra,
+                                    Some(rb_idx),
+                                )?;
                             }
+                        } else {
+                            let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                            finish_get_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                rb_v,
+                                LuaValue::Int(c),
+                                ra,
+                                Some(rb_idx),
+                            )?;
                         }
                     }
                     // ── OP_GETFIELD ──────────────────────────────────────────
                     raw_op::GETFIELD => {
                         let ra = base + i.arg_a();
                         let rb_idx = base + i.arg_b();
-                        let rb_v = state.get_at(rb_idx);
-                        let k_idx = i.arg_c() as usize;
-                        let key = constants[k_idx];
-                        match state.fast_get_short_str(&rb_v, &key)? {
-                            Some(v) => state.set_at(ra, v),
-                            None => {
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                finish_get(state, rb_v, key, ra, true, Some(rb_idx), None)?;
-                                trap = state.ci_trap(ci);
+                        let key = &constants[i.arg_c() as usize];
+                        if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
+                            (&state.stack[rb_idx.0 as usize].val, key)
+                        {
+                            let tbl = *tbl;
+                            let ks = *ks;
+                            let v = tbl.get_short_str(&ks);
+                            if !matches!(v, LuaValue::Nil) {
+                                state.stack[ra.0 as usize].val = v;
+                            } else if let Some(mt) = tbl.metatable() {
+                                let idx_name = state.global().tmname[TagMethod::Index as usize];
+                                if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
+                                    idx_name,
+                                    tbl,
+                                    mt,
+                                    &ks,
+                                    &mut state.stack[ra.0 as usize].val,
+                                ) {
+                                    finish_get_slow(
+                                        state,
+                                        ci,
+                                        pc,
+                                        &mut trap,
+                                        LuaValue::Table(cur_tbl),
+                                        key.load(),
+                                        ra,
+                                        if is_first { Some(rb_idx) } else { None },
+                                    )?;
+                                }
+                            } else {
+                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
+                        } else {
+                            let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                            finish_get_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                rb_v,
+                                key.load(),
+                                ra,
+                                Some(rb_idx),
+                            )?;
                         }
                     }
                     // ── OP_SETTABUP ──────────────────────────────────────────
                     raw_op::SETTABUP => {
                         let a = i.arg_a() as usize;
-                        let b_idx = i.arg_b() as usize; // key is KB(i)
+                        let key = constants[i.arg_b() as usize];
                         let rc_v = if i.test_k() {
                             constants[i.arg_c() as usize]
                         } else {
-                            state.get_at(base + i.arg_c())
+                            state.stack[(base + i.arg_c()).0 as usize].val.load()
                         };
                         let upval = state.upvalue_get(&cl, a);
-                        let key = constants[b_idx];
                         if let LuaValue::Table(tbl) = upval {
                             if !tbl.has_metatable() {
                                 if rc_v.is_collectable() {
@@ -2272,49 +2370,48 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 } else {
                                     tbl.raw_set(state, key, rc_v)?;
                                 }
-                                continue 'dispatch;
-                            }
-                        }
-                        match state.fast_get_short_str(&upval, &key)? {
-                            Some(_slot) => {
-                                state.gc_value_barrier_back(&upval, &rc_v);
-                                if let LuaValue::Table(tbl) = upval {
-                                    if let LuaValue::Str(s) = key {
-                                        tbl.raw_set_short_str(state, s, rc_v)?;
-                                    } else {
-                                        tbl.raw_set(state, key, rc_v)?;
+                            } else if let LuaValue::Str(s) = key {
+                                if s.is_short() {
+                                    match tbl.try_update_nonnil_short_str(&s, rc_v) {
+                                        Ok(()) => {
+                                            if rc_v.is_collectable() {
+                                                state.gc_table_barrier_back(&tbl, &rc_v);
+                                            }
+                                        }
+                                        Err(rc_v) => {
+                                            finish_set_upval_slow(
+                                                state, &cl, a, ci, pc, &mut trap, upval, key, rc_v,
+                                            )?;
+                                        }
                                     }
                                 } else {
-                                    state.table_raw_set(&upval, key, rc_v)?;
+                                    set_upval_mt_generic_slow(
+                                        state, &cl, a, ci, pc, &mut trap, tbl, key, rc_v,
+                                    )?;
                                 }
+                            } else {
+                                set_upval_mt_generic_slow(
+                                    state, &cl, a, ci, pc, &mut trap, tbl, key, rc_v,
+                                )?;
                             }
-                            None => {
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                let upval_name: Vec<u8> = cl
-                                    .proto
-                                    .upvalues
-                                    .get(a)
-                                    .and_then(|uv| uv.name.as_ref())
-                                    .map(|s| s.as_bytes().to_vec())
-                                    .unwrap_or_else(|| b"?".to_vec());
-                                let hint: Option<(&[u8], &[u8])> = Some((b"upvalue", &upval_name));
-                                finish_set(state, upval, key, rc_v, false, None, hint)?;
-                                trap = state.ci_trap(ci);
-                            }
+                        } else {
+                            finish_set_upval_slow(
+                                state, &cl, a, ci, pc, &mut trap, upval, key, rc_v,
+                            )?;
                         }
                     }
                     // ── OP_SETTABLE ───────────────────────────────────────────
                     raw_op::SETTABLE => {
                         let ra_idx = base + i.arg_a();
-                        let ra_v = state.get_at(ra_idx);
-                        let rb_v = state.get_at(base + i.arg_b());
+                        let rb_idx = base + i.arg_b();
                         let rc_v = if i.test_k() {
-                            constants[i.arg_c() as usize]
+                            constants[i.arg_c() as usize].load()
                         } else {
-                            state.get_at(base + i.arg_c())
+                            state.stack[(base + i.arg_c()).0 as usize].val.load()
                         };
-                        if let LuaValue::Table(tbl) = ra_v {
+                        if let LuaValue::Table(tbl) = &state.stack[ra_idx.0 as usize].val {
+                            let tbl = *tbl;
+                            let rb_v = state.stack[rb_idx.0 as usize].val.load();
                             if !tbl.has_metatable() {
                                 if rc_v.is_collectable() {
                                     state.gc_table_barrier_back(&tbl, &rc_v);
@@ -2327,137 +2424,188 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                     _ => tbl.raw_set(state, rb_v, rc_v)?,
                                 }
                             } else {
-                                let fast = if let LuaValue::Int(n) = &rb_v {
-                                    state.fast_get_int(&ra_v, *n)?
-                                } else {
-                                    state.fast_get(&ra_v, &rb_v)?
-                                };
-                                if fast.is_some() {
-                                    state.gc_value_barrier_back(&ra_v, &rc_v);
-                                    match rb_v {
-                                        LuaValue::Int(n) => tbl.raw_set_int(state, n, rc_v)?,
-                                        LuaValue::Str(s) if s.is_short() => {
-                                            tbl.raw_set_short_str(state, s, rc_v)?
+                                match rb_v {
+                                    LuaValue::Int(n) => match tbl.try_update_nonnil_int(n, rc_v) {
+                                        Ok(()) => {
+                                            if rc_v.is_collectable() {
+                                                state.gc_table_barrier_back(&tbl, &rc_v);
+                                            }
                                         }
-                                        _ => tbl.raw_set(state, rb_v, rc_v)?,
+                                        Err(rc_v) => {
+                                            finish_set_slow(
+                                                state,
+                                                ci,
+                                                pc,
+                                                &mut trap,
+                                                LuaValue::Table(tbl),
+                                                rb_v,
+                                                rc_v,
+                                                ra_idx,
+                                            )?;
+                                        }
+                                    },
+                                    LuaValue::Str(s) if s.is_short() => {
+                                        match tbl.try_update_nonnil_short_str(&s, rc_v) {
+                                            Ok(()) => {
+                                                if rc_v.is_collectable() {
+                                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                                }
+                                            }
+                                            Err(rc_v) => {
+                                                finish_set_slow(
+                                                    state,
+                                                    ci,
+                                                    pc,
+                                                    &mut trap,
+                                                    LuaValue::Table(tbl),
+                                                    rb_v,
+                                                    rc_v,
+                                                    ra_idx,
+                                                )?;
+                                            }
+                                        }
                                     }
-                                } else {
-                                    state.set_ci_savedpc(ci, pc as u32);
-                                    state.set_top(state.ci_top(ci));
-                                    finish_set(state, ra_v, rb_v, rc_v, false, Some(ra_idx), None)?;
-                                    trap = state.ci_trap(ci);
+                                    _ => {
+                                        set_table_mt_generic_slow(
+                                            state, ci, pc, &mut trap, tbl, rb_v, rc_v, ra_idx,
+                                        )?;
+                                    }
                                 }
                             }
                         } else {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            state.set_top(state.ci_top(ci));
-                            finish_set(state, ra_v, rb_v, rc_v, false, Some(ra_idx), None)?;
-                            trap = state.ci_trap(ci);
+                            let ra_v = state.stack[ra_idx.0 as usize].val.load();
+                            let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                            finish_set_slow(state, ci, pc, &mut trap, ra_v, rb_v, rc_v, ra_idx)?;
                         }
                     }
                     // ── OP_SETI ───────────────────────────────────────────────
                     raw_op::SETI => {
                         let ra_idx = base + i.arg_a();
-                        let ra_v = state.get_at(ra_idx);
                         let c = i.arg_b() as i64;
                         let rc_v = if i.test_k() {
-                            constants[i.arg_c() as usize]
+                            constants[i.arg_c() as usize].load()
                         } else {
-                            state.get_at(base + i.arg_c())
+                            state.stack[(base + i.arg_c()).0 as usize].val.load()
                         };
-                        if let LuaValue::Table(tbl) = ra_v {
+                        if let LuaValue::Table(tbl) = &state.stack[ra_idx.0 as usize].val {
+                            let tbl = *tbl;
                             if !tbl.has_metatable() {
                                 if rc_v.is_collectable() {
                                     state.gc_table_barrier_back(&tbl, &rc_v);
                                 }
                                 tbl.raw_set_int(state, c, rc_v)?;
                             } else {
-                                let fast = state.fast_get_int(&ra_v, c)?;
-                                if fast.is_some() {
-                                    state.gc_value_barrier_back(&ra_v, &rc_v);
-                                    tbl.raw_set_int(state, c, rc_v)?;
-                                } else {
-                                    state.set_ci_savedpc(ci, pc as u32);
-                                    state.set_top(state.ci_top(ci));
-                                    finish_set(
-                                        state,
-                                        ra_v,
-                                        LuaValue::Int(c),
-                                        rc_v,
-                                        false,
-                                        Some(ra_idx),
-                                        None,
-                                    )?;
-                                    trap = state.ci_trap(ci);
+                                match tbl.try_update_nonnil_int(c, rc_v) {
+                                    Ok(()) => {
+                                        if rc_v.is_collectable() {
+                                            state.gc_table_barrier_back(&tbl, &rc_v);
+                                        }
+                                    }
+                                    Err(rc_v) => {
+                                        finish_set_slow(
+                                            state,
+                                            ci,
+                                            pc,
+                                            &mut trap,
+                                            LuaValue::Table(tbl),
+                                            LuaValue::Int(c),
+                                            rc_v,
+                                            ra_idx,
+                                        )?;
+                                    }
                                 }
                             }
                         } else {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            state.set_top(state.ci_top(ci));
-                            finish_set(
+                            let ra_v = state.stack[ra_idx.0 as usize].val.load();
+                            finish_set_slow(
                                 state,
+                                ci,
+                                pc,
+                                &mut trap,
                                 ra_v,
                                 LuaValue::Int(c),
                                 rc_v,
-                                false,
-                                Some(ra_idx),
-                                None,
+                                ra_idx,
                             )?;
-                            trap = state.ci_trap(ci);
                         }
                     }
                     // ── OP_SETFIELD ───────────────────────────────────────────
                     raw_op::SETFIELD => {
                         let ra_idx = base + i.arg_a();
-                        let ra_v = state.get_at(ra_idx);
-                        let b_idx = i.arg_b() as usize;
-                        let key = constants[b_idx];
+                        let key = &constants[i.arg_b() as usize];
                         let rc_v = if i.test_k() {
-                            constants[i.arg_c() as usize]
+                            constants[i.arg_c() as usize].load()
                         } else {
-                            state.get_at(base + i.arg_c())
+                            state.stack[(base + i.arg_c()).0 as usize].val.load()
                         };
-                        if let LuaValue::Table(tbl) = ra_v {
+                        if let LuaValue::Table(tbl) = &state.stack[ra_idx.0 as usize].val {
+                            let tbl = *tbl;
                             if !tbl.has_metatable() {
                                 if rc_v.is_collectable() {
                                     state.gc_table_barrier_back(&tbl, &rc_v);
                                 }
-                                if let LuaValue::Str(s) = key {
+                                if let LuaValue::Str(s) = *key {
                                     tbl.raw_set_short_str(state, s, rc_v)?;
                                 } else {
-                                    tbl.raw_set(state, key, rc_v)?;
+                                    tbl.raw_set(state, key.load(), rc_v)?;
                                 }
-                            } else {
-                                match state.fast_get_short_str(&ra_v, &key)? {
-                                    Some(_) => {
-                                        state.gc_value_barrier_back(&ra_v, &rc_v);
-                                        if let LuaValue::Str(s) = key {
-                                            tbl.raw_set_short_str(state, s, rc_v)?;
-                                        } else {
-                                            tbl.raw_set(state, key, rc_v)?;
+                            } else if let LuaValue::Str(s) = *key {
+                                if s.is_short() {
+                                    match tbl.try_update_nonnil_short_str(&s, rc_v) {
+                                        Ok(()) => {
+                                            if rc_v.is_collectable() {
+                                                state.gc_table_barrier_back(&tbl, &rc_v);
+                                            }
+                                        }
+                                        Err(rc_v) => {
+                                            finish_set_slow(
+                                                state,
+                                                ci,
+                                                pc,
+                                                &mut trap,
+                                                LuaValue::Table(tbl),
+                                                key.load(),
+                                                rc_v,
+                                                ra_idx,
+                                            )?;
                                         }
                                     }
-                                    None => {
-                                        state.set_ci_savedpc(ci, pc as u32);
-                                        state.set_top(state.ci_top(ci));
-                                        finish_set(
-                                            state,
-                                            ra_v,
-                                            key,
-                                            rc_v,
-                                            false,
-                                            Some(ra_idx),
-                                            None,
-                                        )?;
-                                        trap = state.ci_trap(ci);
-                                    }
+                                } else {
+                                    set_table_mt_generic_slow(
+                                        state,
+                                        ci,
+                                        pc,
+                                        &mut trap,
+                                        tbl,
+                                        key.load(),
+                                        rc_v,
+                                        ra_idx,
+                                    )?;
                                 }
+                            } else {
+                                set_table_mt_generic_slow(
+                                    state,
+                                    ci,
+                                    pc,
+                                    &mut trap,
+                                    tbl,
+                                    key.load(),
+                                    rc_v,
+                                    ra_idx,
+                                )?;
                             }
                         } else {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            state.set_top(state.ci_top(ci));
-                            finish_set(state, ra_v, key, rc_v, false, Some(ra_idx), None)?;
-                            trap = state.ci_trap(ci);
+                            let ra_v = state.stack[ra_idx.0 as usize].val.load();
+                            finish_set_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                ra_v,
+                                key.load(),
+                                rc_v,
+                                ra_idx,
+                            )?;
                         }
                     }
                     // ── OP_NEWTABLE ───────────────────────────────────────────
@@ -2477,15 +2625,14 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         } else {
                             pc += 1; // skip extra argument even if zero
                         }
-                        state.set_top(ra + 1);
+                        state.set_top_idx(ra + 1);
                         let t = if b != 0 || c != 0 {
                             state.new_table_with_sizes(c as u32, b as u32)?
                         } else {
                             state.new_table()
                         };
-                        state.set_at(ra, LuaValue::Table(t.clone()));
+                        state.stack[ra.0 as usize].val = LuaValue::Table(t);
                         state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(ra + 1);
                         state.gc_cond_step();
                         if state.hookmask != 0 {
                             trap = state.ci_trap(ci);
@@ -2495,38 +2642,68 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     raw_op::SELF_ => {
                         let ra = base + i.arg_a();
                         let rb_idx = base + i.arg_b();
-                        let rb_v = state.get_at(rb_idx);
-                        let k_idx = i.arg_c() as usize; // RKC key (always a string)
+                        let rb_v = state.stack[rb_idx.0 as usize].val.load();
                         let key = if i.test_k() {
-                            constants[k_idx]
+                            constants[i.arg_c() as usize].load()
                         } else {
-                            state.get_at(base + i.arg_c())
+                            state.stack[(base + i.arg_c()).0 as usize].val.load()
                         };
-                        state.set_at(ra + 1, rb_v.clone());
-                        match state.fast_get_short_str(&rb_v, &key)? {
-                            Some(v) => state.set_at(ra, v),
-                            None => {
-                                state.set_ci_savedpc(ci, pc as u32);
-                                state.set_top(state.ci_top(ci));
-                                finish_get(state, rb_v, key, ra, true, Some(rb_idx), None)?;
-                                trap = state.ci_trap(ci);
+                        state.stack[(ra + 1).0 as usize].val = rb_v;
+                        if let (LuaValue::Table(tbl), LuaValue::Str(ks)) = (rb_v, key) {
+                            let v = tbl.get_short_str(&ks);
+                            if !matches!(v, LuaValue::Nil) {
+                                state.stack[ra.0 as usize].val = v;
+                            } else if let Some(mt) = tbl.metatable() {
+                                let idx_name = state.global().tmname[TagMethod::Index as usize];
+                                if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
+                                    idx_name,
+                                    tbl,
+                                    mt,
+                                    &ks,
+                                    &mut state.stack[ra.0 as usize].val,
+                                ) {
+                                    finish_get_slow(
+                                        state,
+                                        ci,
+                                        pc,
+                                        &mut trap,
+                                        LuaValue::Table(cur_tbl),
+                                        key,
+                                        ra,
+                                        if is_first { Some(rb_idx) } else { None },
+                                    )?;
+                                }
+                            } else {
+                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
+                        } else {
+                            finish_get_slow(
+                                state,
+                                ci,
+                                pc,
+                                &mut trap,
+                                rb_v,
+                                key,
+                                ra,
+                                Some(rb_idx),
+                            )?;
                         }
                     }
                     // ── Arithmetic immediates ──────────────────────────────────
                     raw_op::ADDI => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
                         let imm = i.arg_s_c() as i64;
-                        let rb_v = state.stack[rb.0 as usize].val;
-                        match rb_v {
+                        match &state.stack[rb].val {
                             LuaValue::Int(iv1) => {
+                                let res = intop_add(*iv1, imm);
                                 pc += 1;
-                                state.stack[ra.0 as usize].val = LuaValue::Int(intop_add(iv1, imm));
+                                state.stack[ra].val = LuaValue::Int(res);
                             }
                             LuaValue::Float(nb) => {
+                                let res = *nb + imm as f64;
                                 pc += 1;
-                                state.stack[ra.0 as usize].val = LuaValue::Float(nb + imm as f64);
+                                state.stack[ra].val = LuaValue::Float(res);
                             }
                             _ => {}
                         }
@@ -2534,86 +2711,132 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     // ── Arithmetic with K constant operand ─────────────────────
                     raw_op::ADDK => {
                         let ra = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let kv = constants[i.arg_c() as usize];
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Int(intop_add(i1, i2));
-                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Float(n1 + n2);
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kv = &constants[i.arg_c() as usize];
+                        match (&state.stack[rb].val, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_add(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra].val = LuaValue::Float(n1 + n2);
+                                }
+                            }
                         }
                     }
                     raw_op::SUBK => {
                         let ra = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let kv = constants[i.arg_c() as usize];
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Int(intop_sub(i1, i2));
-                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Float(n1 - n2);
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kv = &constants[i.arg_c() as usize];
+                        match (&state.stack[rb].val, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_sub(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra].val = LuaValue::Float(n1 - n2);
+                                }
+                            }
                         }
                     }
                     raw_op::MULK => {
                         let ra = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let kv = constants[i.arg_c() as usize];
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Int(intop_mul(i1, i2));
-                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
-                            pc += 1;
-                            state.stack[ra].val = LuaValue::Float(n1 * n2);
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kv = &constants[i.arg_c() as usize];
+                        match (&state.stack[rb].val, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_mul(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra].val = LuaValue::Float(n1 * n2);
+                                }
+                            }
                         }
                     }
                     raw_op::MODK => {
                         let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = constants[i.arg_c() as usize];
-                        state.set_ci_savedpc(ci, pc as u32); // savestate for div-by-zero
-                        state.set_top(state.ci_top(ci));
-                        arith_op_checked(state, ra, &v1, &v2, &mut pc, |a, b| imod(a, b), fmodf)?;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kidx = i.arg_c() as usize;
+                        match (&state.stack[rb].val, &constants[kidx]) {
+                            (LuaValue::Int(m), LuaValue::Int(n))
+                                if (*n as u64).wrapping_add(1) > 1 =>
+                            {
+                                let (m, n) = (*m, *n);
+                                let mut r = m % n;
+                                if r != 0 && (r ^ n) < 0 {
+                                    r += n;
+                                }
+                                pc += 1;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(r);
+                            }
+                            _ => {
+                                let v1 = state.stack[rb].val.load();
+                                let v2 = constants[kidx].load();
+                                mod_slow(state, ci, ra, v1, v2, &mut pc)?;
+                            }
+                        }
                     }
                     raw_op::POWK => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let kidx = i.arg_c() as usize;
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kv = &constants[i.arg_c() as usize];
                         if let (Some(n1), Some(n2)) =
-                            (state.get_num_at(rb), state.proto_const_num(&cl, kidx))
+                            (number_value_ref(&state.stack[rb].val), number_value_ref(kv))
                         {
                             pc += 1;
                             let r = if n2 == 2.0 { n1 * n1 } else { n1.powf(n2) };
-                            state.set_at(ra, LuaValue::Float(r));
+                            state.stack[ra].val = LuaValue::Float(r);
                         }
                     }
                     raw_op::DIVK => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let kidx = i.arg_c() as usize;
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kv = &constants[i.arg_c() as usize];
                         if let (Some(n1), Some(n2)) =
-                            (state.get_num_at(rb), state.proto_const_num(&cl, kidx))
+                            (number_value_ref(&state.stack[rb].val), number_value_ref(kv))
                         {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 / n2));
+                            state.stack[ra].val = LuaValue::Float(n1 / n2);
                         }
                     }
                     raw_op::IDIVK => {
                         let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = constants[i.arg_c() as usize];
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(state.ci_top(ci));
-                        arith_op_checked(
-                            state,
-                            ra,
-                            &v1,
-                            &v2,
-                            &mut pc,
-                            |a, b| idiv(a, b),
-                            |a, b| (a / b).floor(),
-                        )?;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let kidx = i.arg_c() as usize;
+                        match (&state.stack[rb].val, &constants[kidx]) {
+                            (LuaValue::Int(m), LuaValue::Int(n))
+                                if (*n as u64).wrapping_add(1) > 1 =>
+                            {
+                                let (m, n) = (*m, *n);
+                                let mut q = m / n;
+                                if (m ^ n) < 0 && m % n != 0 {
+                                    q -= 1;
+                                }
+                                pc += 1;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(q);
+                            }
+                            _ => {
+                                let v1 = state.stack[rb].val.load();
+                                let v2 = constants[kidx].load();
+                                idiv_slow(state, ci, ra, v1, v2, &mut pc)?;
+                            }
+                        }
                     }
                     raw_op::BANDK => {
                         let ra = base + i.arg_a();
@@ -2654,88 +2877,134 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     // ── Arithmetic with register operands ──────────────────────
                     raw_op::ADD => {
                         let ra_u = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Int(intop_add(i1, i2));
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value(rb_v), number_value(rc_v))
-                        {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Float(n1 + n2);
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let rc_u = (base + i.arg_c()).0 as usize;
+                        match (&state.stack[rb_u].val, &state.stack[rc_u].val) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_add(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra_u].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra_u].val = LuaValue::Float(n1 + n2);
+                                }
+                            }
                         }
                     }
                     raw_op::SUB => {
                         let ra_u = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Int(intop_sub(i1, i2));
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value(rb_v), number_value(rc_v))
-                        {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Float(n1 - n2);
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let rc_u = (base + i.arg_c()).0 as usize;
+                        match (&state.stack[rb_u].val, &state.stack[rc_u].val) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_sub(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra_u].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra_u].val = LuaValue::Float(n1 - n2);
+                                }
+                            }
                         }
                     }
                     raw_op::MUL => {
                         let ra_u = (base + i.arg_a()).0 as usize;
-                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
-                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Int(intop_mul(i1, i2));
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value(rb_v), number_value(rc_v))
-                        {
-                            pc += 1;
-                            state.stack[ra_u].val = LuaValue::Float(n1 * n2);
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let rc_u = (base + i.arg_c()).0 as usize;
+                        match (&state.stack[rb_u].val, &state.stack[rc_u].val) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_mul(*i1, *i2);
+                                pc += 1;
+                                state.stack[ra_u].val = LuaValue::Int(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc += 1;
+                                    state.stack[ra_u].val = LuaValue::Float(n1 * n2);
+                                }
+                            }
                         }
                     }
                     raw_op::MOD => {
                         let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = state.get_at(base + i.arg_c());
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(state.ci_top(ci));
-                        arith_op_checked(state, ra, &v1, &v2, &mut pc, |a, b| imod(a, b), fmodf)?;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let rc_u = (base + i.arg_c()).0 as usize;
+                        match (&state.stack[rb_u].val, &state.stack[rc_u].val) {
+                            (LuaValue::Int(m), LuaValue::Int(n))
+                                if (*n as u64).wrapping_add(1) > 1 =>
+                            {
+                                let (m, n) = (*m, *n);
+                                let mut r = m % n;
+                                if r != 0 && (r ^ n) < 0 {
+                                    r += n;
+                                }
+                                pc += 1;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(r);
+                            }
+                            _ => {
+                                let v1 = state.stack[rb_u].val.load();
+                                let v2 = state.stack[rc_u].val.load();
+                                mod_slow(state, ci, ra, v1, v2, &mut pc)?;
+                            }
+                        }
                     }
                     raw_op::POW => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let rc = base + i.arg_c();
-                        if let Some((n1, n2)) = state.get_num_pair_at(rb, rc) {
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let rc = (base + i.arg_c()).0 as usize;
+                        if let (Some(n1), Some(n2)) = (
+                            number_value_ref(&state.stack[rb].val),
+                            number_value_ref(&state.stack[rc].val),
+                        ) {
                             pc += 1;
                             let r = if n2 == 2.0 { n1 * n1 } else { n1.powf(n2) };
-                            state.set_at(ra, LuaValue::Float(r));
+                            state.stack[ra].val = LuaValue::Float(r);
                         }
                     }
                     raw_op::DIV => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let rc = base + i.arg_c();
-                        if let Some((n1, n2)) = state.get_num_pair_at(rb, rc) {
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb = (base + i.arg_b()).0 as usize;
+                        let rc = (base + i.arg_c()).0 as usize;
+                        if let (Some(n1), Some(n2)) = (
+                            number_value_ref(&state.stack[rb].val),
+                            number_value_ref(&state.stack[rc].val),
+                        ) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 / n2));
+                            state.stack[ra].val = LuaValue::Float(n1 / n2);
                         }
                     }
                     raw_op::IDIV => {
                         let ra = base + i.arg_a();
-                        let v1 = state.get_at(base + i.arg_b());
-                        let v2 = state.get_at(base + i.arg_c());
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(state.ci_top(ci));
-                        arith_op_checked(
-                            state,
-                            ra,
-                            &v1,
-                            &v2,
-                            &mut pc,
-                            |a, b| idiv(a, b),
-                            |a, b| (a / b).floor(),
-                        )?;
+                        let rb_u = (base + i.arg_b()).0 as usize;
+                        let rc_u = (base + i.arg_c()).0 as usize;
+                        match (&state.stack[rb_u].val, &state.stack[rc_u].val) {
+                            (LuaValue::Int(m), LuaValue::Int(n))
+                                if (*n as u64).wrapping_add(1) > 1 =>
+                            {
+                                let (m, n) = (*m, *n);
+                                let mut q = m / n;
+                                if (m ^ n) < 0 && m % n != 0 {
+                                    q -= 1;
+                                }
+                                pc += 1;
+                                state.stack[ra.0 as usize].val = LuaValue::Int(q);
+                            }
+                            _ => {
+                                let v1 = state.stack[rb_u].val.load();
+                                let v2 = state.stack[rc_u].val.load();
+                                idiv_slow(state, ci, ra, v1, v2, &mut pc)?;
+                            }
+                        }
                     }
                     // ── Bitwise with register operands ─────────────────────────
                     // if (tointegerns(v1, &i1) && tointegerns(v2, &i2)) { pc++; setivalue... }
@@ -3008,9 +3277,18 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── OP_EQK ────────────────────────────────────────────────
                     raw_op::EQK => {
-                        let ra_v = state.get_at(base + i.arg_a());
-                        let rb_v = constants[i.arg_b() as usize];
-                        let cond = equal_obj(None, &ra_v, &rb_v)? as u32;
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let kb = &constants[i.arg_b() as usize];
+                        let cond = match (&state.stack[ra_u].val, kb) {
+                            (LuaValue::Str(s1), LuaValue::Str(s2)) => {
+                                GcRef::ptr_eq(s1, s2) || s1 == s2
+                            }
+                            (LuaValue::Int(a), LuaValue::Int(b)) => a == b,
+                            (LuaValue::Float(a), LuaValue::Float(b)) => a == b,
+                            (LuaValue::Bool(a), LuaValue::Bool(b)) => a == b,
+                            (LuaValue::Nil, LuaValue::Nil) => true,
+                            (v1, v2) => equal_obj(None, v1, v2)?,
+                        };
                         if (cond as i32) != i.arg_k() {
                             pc += 1;
                         } else {
@@ -3024,9 +3302,9 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     //    elif (ttisfloat) cond = numeq(fltvalue, cast_num(im))
                     //    else cond = 0
                     raw_op::EQI => {
-                        let ra_v = state.get_at(base + i.arg_a());
+                        let ra_u = (base + i.arg_a()).0 as usize;
                         let im = i.arg_s_b() as i64;
-                        let cond: bool = match &ra_v {
+                        let cond: bool = match &state.stack[ra_u].val {
                             LuaValue::Int(iv) => *iv == im,
                             LuaValue::Float(fv) => *fv == im as f64,
                             _ => false,
@@ -3622,58 +3900,12 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     //    else Bx-1 indexes the constant table for the name.
                     raw_op::ERRNNIL => {
                         let ra = base + i.arg_a();
-                        if !matches!(state.get_at(ra), LuaValue::Nil) {
-                            let bx = i.arg_bx();
-                            let name: Vec<u8> = if bx == 0 {
-                                b"?".to_vec()
-                            } else {
-                                match constants[(bx - 1) as usize] {
-                                    LuaValue::Str(s) => s.as_bytes().to_vec(),
-                                    _ => b"?".to_vec(),
-                                }
-                            };
-                            let mut msg = Vec::with_capacity(name.len() + 24);
-                            msg.extend_from_slice(b"global '");
-                            msg.extend_from_slice(&name);
-                            msg.extend_from_slice(b"' already defined");
-                            state.set_ci_savedpc(ci, pc as u32);
-                            return Err(crate::debug::prefixed_runtime_pub(state, msg));
+                        if !matches!(state.stack[ra.0 as usize].val, LuaValue::Nil) {
+                            return Err(errnnil_slow(state, ci, pc, constants, i));
                         }
                     }
-                    // ── OP_VARARGPACK (Lua 5.5 named varargs) ──────────────────
-                    //    Pack the current frame's extra varargs into a fresh
-                    //    table stored in register A. Mirrors `table.pack(...)`:
-                    //    a 1-based sequence of all extra args plus an integer
-                    //    `.n` field counting them (nil holes included). The
-                    //    extra args were moved by VARARGPREP to the slots just
-                    //    below `ci->func`, i.e. `ci_func - nextra .. ci_func-1`.
                     raw_op::VARARGPACK => {
-                        if !cl.proto.vararg_table_needed && !i.test_k() {
-                            state.set_ci_savedpc(ci, pc as u32);
-                            continue;
-                        }
-                        let ra = base + i.arg_a();
-                        let nextra = state.ci_nextraargs(ci);
-                        let ci_func: StackIdx = state.ci_base(ci) - 1;
-                        let t = if nextra > 0 {
-                            state.new_table_with_sizes(nextra as u32, 1)?
-                        } else {
-                            state.new_table()
-                        };
-                        for k in 0..nextra {
-                            let src: StackIdx = ci_func - nextra as i32 + k as i32;
-                            let val = state.get_at(src);
-                            t.raw_set_int(state, (k + 1) as i64, val)?;
-                        }
-                        let n_key = state.intern_str(b"n")?;
-                        t.raw_set(state, LuaValue::Str(n_key), LuaValue::Int(nextra as i64))?;
-                        state.set_at(ra, LuaValue::Table(t));
-                        state.set_ci_savedpc(ci, pc as u32);
-                        state.set_top(ra + 1);
-                        state.gc_cond_step();
-                        if state.hookmask != 0 {
-                            trap = state.ci_trap(ci);
-                        }
+                        exec_varargpack(state, &cl, ci, base, i, pc, &mut trap)?;
                     }
                     _ => invalid_opcode(raw_op),
                 } // end match opcode
@@ -3695,10 +3927,10 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
 // ─── Local opcode dispatch helpers ───────────────────────────────────────────
 
 #[inline(always)]
-fn number_value(v: LuaValue) -> Option<f64> {
+fn number_value_ref(v: &LuaValue) -> Option<f64> {
     match v {
-        LuaValue::Float(f) => Some(f),
-        LuaValue::Int(i) => Some(i as f64),
+        LuaValue::Float(f) => Some(*f),
+        LuaValue::Int(i) => Some(*i as f64),
         _ => None,
     }
 }
@@ -3909,5 +4141,301 @@ fn return1_hook(
     state.set_ci_savedpc(ci, pc);
     state.poscall(ci, 1)?;
     *trap = true;
+    Ok(())
+}
+
+/// Walk pure-table `__index` chains for a short-string key without touching
+/// savedpc, stack top, or hooks. Writes the resolved value (or `Nil`) to `out`
+/// and returns `None` on completion, or returns `Some((cur_tbl, is_first))`
+/// when a non-table `__index` handler or a deep/cyclic chain needs [`finish_get`].
+#[inline]
+fn fast_get_short_str_mt(
+    idx_name: GcRef<lua_types::string::LuaString>,
+    mut tbl: GcRef<lua_types::table::LuaTable>,
+    mut mt: GcRef<lua_types::table::LuaTable>,
+    ks: &GcRef<lua_types::string::LuaString>,
+    out: &mut LuaValue,
+) -> Option<(GcRef<lua_types::table::LuaTable>, bool)> {
+    let mut first = true;
+    for _ in 0..16 {
+        let tm = mt.get_short_str(&idx_name);
+        match tm {
+            LuaValue::Table(idx_tbl) => {
+                let v = idx_tbl.get_short_str(ks);
+                if !matches!(v, LuaValue::Nil) {
+                    *out = v;
+                    return None;
+                }
+                match idx_tbl.metatable() {
+                    Some(next_mt) => {
+                        tbl = idx_tbl;
+                        mt = next_mt;
+                        first = false;
+                    }
+                    None => {
+                        *out = LuaValue::Nil;
+                        return None;
+                    }
+                }
+            }
+            LuaValue::Nil => {
+                *out = LuaValue::Nil;
+                return None;
+            }
+            _ => return Some((tbl, first)),
+        }
+    }
+    Some((tbl, first))
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_get_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    t_val: LuaValue,
+    key: LuaValue,
+    ra: StackIdx,
+    t_idx: Option<StackIdx>,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    finish_get(state, t_val, key, ra, true, t_idx, None)?;
+    *trap = state.ci_trap(ci);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_get_upval_slow(
+    state: &mut LuaState,
+    cl: &GcRef<lua_types::closure::LuaLClosure>,
+    upval_idx: usize,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    t_val: LuaValue,
+    key: LuaValue,
+    ra: StackIdx,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    let upval_name: Vec<u8> = cl
+        .0
+        .proto
+        .upvalues
+        .get(upval_idx)
+        .and_then(|uv| uv.name.as_ref())
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_else(|| b"?".to_vec());
+    let hint: Option<(&[u8], &[u8])> = Some((b"upvalue", &upval_name));
+    finish_get(state, t_val, key, ra, true, None, hint)?;
+    *trap = state.ci_trap(ci);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn set_table_mt_generic_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    tbl: GcRef<lua_types::table::LuaTable>,
+    key: LuaValue,
+    val: LuaValue,
+    t_idx: StackIdx,
+) -> Result<(), LuaError> {
+    if !matches!(tbl.get(&key), LuaValue::Nil) {
+        if val.is_collectable() {
+            state.gc_table_barrier_back(&tbl, &val);
+        }
+        tbl.raw_set(state, key, val)
+    } else {
+        finish_set_slow(state, ci, pc, trap, LuaValue::Table(tbl), key, val, t_idx)
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn set_upval_mt_generic_slow(
+    state: &mut LuaState,
+    cl: &GcRef<lua_types::closure::LuaLClosure>,
+    upval_idx: usize,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    tbl: GcRef<lua_types::table::LuaTable>,
+    key: LuaValue,
+    val: LuaValue,
+) -> Result<(), LuaError> {
+    if !matches!(tbl.get(&key), LuaValue::Nil) {
+        if val.is_collectable() {
+            state.gc_table_barrier_back(&tbl, &val);
+        }
+        tbl.raw_set(state, key, val)
+    } else {
+        finish_set_upval_slow(
+            state,
+            cl,
+            upval_idx,
+            ci,
+            pc,
+            trap,
+            LuaValue::Table(tbl),
+            key,
+            val,
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_set_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    t_val: LuaValue,
+    key: LuaValue,
+    val: LuaValue,
+    t_idx: StackIdx,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    finish_set(state, t_val, key, val, false, Some(t_idx), None)?;
+    *trap = state.ci_trap(ci);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_set_upval_slow(
+    state: &mut LuaState,
+    cl: &GcRef<lua_types::closure::LuaLClosure>,
+    upval_idx: usize,
+    ci: CallInfoIdx,
+    pc: usize,
+    trap: &mut bool,
+    t_val: LuaValue,
+    key: LuaValue,
+    val: LuaValue,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(state.ci_top(ci));
+    let upval_name: Vec<u8> = cl
+        .proto
+        .upvalues
+        .get(upval_idx)
+        .and_then(|uv| uv.name.as_ref())
+        .map(|s| s.as_bytes().to_vec())
+        .unwrap_or_else(|| b"?".to_vec());
+    let hint: Option<(&[u8], &[u8])> = Some((b"upvalue", &upval_name));
+    finish_set(state, t_val, key, val, false, None, hint)?;
+    *trap = state.ci_trap(ci);
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn mod_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    ra: StackIdx,
+    v1: LuaValue,
+    v2: LuaValue,
+    pc: &mut usize,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, *pc as u32);
+    state.set_top(state.ci_top(ci));
+    arith_op_checked(state, ra, &v1, &v2, pc, imod, fmodf)
+}
+
+#[cold]
+#[inline(never)]
+fn idiv_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    ra: StackIdx,
+    v1: LuaValue,
+    v2: LuaValue,
+    pc: &mut usize,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, *pc as u32);
+    state.set_top(state.ci_top(ci));
+    arith_op_checked(state, ra, &v1, &v2, pc, idiv, |a, b| (a / b).floor())
+}
+
+#[cold]
+#[inline(never)]
+fn errnnil_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc: usize,
+    constants: &[LuaValue],
+    i: Instruction,
+) -> LuaError {
+    let bx = i.arg_bx();
+    let name: Vec<u8> = if bx == 0 {
+        b"?".to_vec()
+    } else {
+        match constants[(bx - 1) as usize] {
+            LuaValue::Str(s) => s.as_bytes().to_vec(),
+            _ => b"?".to_vec(),
+        }
+    };
+    let mut msg = Vec::with_capacity(name.len() + 24);
+    msg.extend_from_slice(b"global '");
+    msg.extend_from_slice(&name);
+    msg.extend_from_slice(b"' already defined");
+    state.set_ci_savedpc(ci, pc as u32);
+    crate::debug::prefixed_runtime_pub(state, msg)
+}
+
+#[cold]
+#[inline(never)]
+fn exec_varargpack(
+    state: &mut LuaState,
+    cl: &GcRef<lua_types::closure::LuaLClosure>,
+    ci: CallInfoIdx,
+    base: StackIdx,
+    i: Instruction,
+    pc: usize,
+    trap: &mut bool,
+) -> Result<(), LuaError> {
+    if !cl.proto.vararg_table_needed && !i.test_k() {
+        state.set_ci_savedpc(ci, pc as u32);
+        return Ok(());
+    }
+    let ra = base + i.arg_a();
+    let nextra = state.ci_nextraargs(ci);
+    let ci_func: StackIdx = state.ci_base(ci) - 1;
+    let t = if nextra > 0 {
+        state.new_table_with_sizes(nextra as u32, 1)?
+    } else {
+        state.new_table()
+    };
+    for k in 0..nextra {
+        let src: StackIdx = ci_func - nextra as i32 + k as i32;
+        let val = state.get_at(src);
+        t.raw_set_int(state, (k + 1) as i64, val)?;
+    }
+    let n_key = state.intern_str(b"n")?;
+    t.raw_set(state, LuaValue::Str(n_key), LuaValue::Int(nextra as i64))?;
+    state.set_at(ra, LuaValue::Table(t));
+    state.set_ci_savedpc(ci, pc as u32);
+    state.set_top(ra + 1);
+    state.gc_cond_step();
+    if state.hookmask != 0 {
+        *trap = state.ci_trap(ci);
+    }
     Ok(())
 }

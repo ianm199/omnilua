@@ -1033,14 +1033,7 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     fn raw_set_int(&self, _state: &mut LuaState, k: i64, v: LuaValue) -> Result<(), LuaError> {
         match (**self).try_update_int(k, v) {
             Ok(()) => Ok(()),
-            Err(v) => {
-                let before = (**self).buffer_bytes();
-                let result = (**self).try_raw_set_int(k, v);
-                if result.is_ok() {
-                    account_table_buffer_delta(self, before);
-                }
-                result
-            }
+            Err(v) => raw_set_int_absent(self, k, v),
         }
     }
     /// The miss arm inserts a NEW short-string key, so the key itself is
@@ -1074,6 +1067,18 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn raw_set_int_absent(t: &GcRef<LuaTable>, k: i64, v: LuaValue) -> Result<(), LuaError> {
+    let before = (**t).buffer_bytes();
+    let result = (**t).try_raw_set_int(k, v);
+    if result.is_ok() {
+        account_table_buffer_delta(t, before);
+    }
+    result
+}
+
+#[cold]
 #[inline(never)]
 fn raw_set_short_str_absent(
     t: &GcRef<LuaTable>,

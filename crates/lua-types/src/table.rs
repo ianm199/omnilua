@@ -21,13 +21,14 @@
 //! (the slot its hash maps to), the colliding element *is* in its
 //! own main position.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 
-use crate::closure::LuaClosure;
+use crate::closure::{LuaCClosure, LuaCFnPtr, LuaClosure, LuaLClosure};
 use crate::error::LuaError;
 use crate::gc::GcRef;
 use crate::string::LuaString;
-use crate::value::LuaValue;
+use crate::userdata::LuaUserData;
+use crate::value::{LuaThread, LuaValue};
 
 // ── Constants ─────────────────────────────────────────────────────────────────
 
@@ -115,73 +116,226 @@ impl TableFlags {
 
 // ── TableNode ──────────────────────────────────────────────────────────────────
 
-/// One node in a table's hash part.
-///
-/// signed offset into the same node vector.
-pub struct TableNode {
-    /// Value stored at this key.  C: `gval(n)`.
-    pub value: LuaValue,
-    /// Key stored in this node.  C: `n->u.key_val` + `n->u.key_tt`.
-    pub key: LuaValue,
-    /// Collision-chain offset (positive or negative; zero means end of chain).
-    pub next: i32,
-    /// Dead-key tombstone, mirroring C's `LUA_TDEADKEY` (`lgc.c clearkey`).
-    /// Set by the GC traversal when this node's value is nil: the key
-    /// object becomes collectible, so the `key` field may DANGLE from this
-    /// point on. Probes must never dereference a dead key — normal
-    /// get/set equality treats dead nodes as no-match (C: the tt check
-    /// fails), and only the `next`-position lookup matches them, by raw
-    /// pointer bits (C: `equalkey` with `deadok`). `set_key` resurrects
-    /// the node. Lives in the struct's padding; size stays 40 bytes.
-    pub dead: bool,
+const TAG_NIL: u8 = 0;
+const TAG_BOOL: u8 = 1;
+const TAG_INT: u8 = 2;
+const TAG_FLOAT: u8 = 3;
+const TAG_LIGHT_C: u8 = 4;
+const TAG_LIGHT_UD: u8 = 5;
+const TAG_FIRST_COLLECTABLE: u8 = 6;
+const TAG_SHORT_STR: u8 = 6;
+const TAG_LONG_STR: u8 = 7;
+const TAG_TABLE: u8 = 8;
+const TAG_LUA_FN: u8 = 9;
+const TAG_C_FN: u8 = 10;
+const TAG_USERDATA: u8 = 11;
+const TAG_THREAD: u8 = 12;
+const TAG_DEAD_BIT: u8 = 0x80;
+
+#[derive(Clone, Copy)]
+#[repr(C)]
+union RawPayload {
+    zero: u64,
+    b: bool,
+    i: i64,
+    f: f64,
+    s: GcRef<LuaString>,
+    t: GcRef<LuaTable>,
+    lua_fn: GcRef<LuaLClosure>,
+    c_fn: GcRef<LuaCClosure>,
+    light_c: LuaCFnPtr,
+    ud: GcRef<LuaUserData>,
+    lud: *mut std::ffi::c_void,
+    th: GcRef<LuaThread>,
 }
 
+const _: () = assert!(std::mem::size_of::<RawPayload>() == 8);
+
+#[inline(always)]
+fn pack_key(k: &LuaValue) -> (u8, RawPayload) {
+    match *k {
+        LuaValue::Nil => (TAG_NIL, RawPayload { zero: 0 }),
+        LuaValue::Bool(b) => (TAG_BOOL, RawPayload { b }),
+        LuaValue::Int(i) => (TAG_INT, RawPayload { i }),
+        LuaValue::Float(f) => (TAG_FLOAT, RawPayload { f }),
+        LuaValue::Str(s) => (
+            if s.is_short() {
+                TAG_SHORT_STR
+            } else {
+                TAG_LONG_STR
+            },
+            RawPayload { s },
+        ),
+        LuaValue::Table(t) => (TAG_TABLE, RawPayload { t }),
+        LuaValue::Function(LuaClosure::Lua(lua_fn)) => (TAG_LUA_FN, RawPayload { lua_fn }),
+        LuaValue::Function(LuaClosure::C(c_fn)) => (TAG_C_FN, RawPayload { c_fn }),
+        LuaValue::Function(LuaClosure::LightC(light_c)) => (TAG_LIGHT_C, RawPayload { light_c }),
+        LuaValue::UserData(ud) => (TAG_USERDATA, RawPayload { ud }),
+        LuaValue::LightUserData(lud) => (TAG_LIGHT_UD, RawPayload { lud }),
+        LuaValue::Thread(th) => (TAG_THREAD, RawPayload { th }),
+    }
+}
+
+#[allow(unsafe_code)]
+#[inline(always)]
+fn unpack_value(tag: u8, payload: RawPayload) -> LuaValue {
+    // SAFETY: Every `TableNode` tag is written alongside the matching active
+    // `RawPayload` variant by `pack_val`, `pack_key`, `set_short_str_key`, or
+    // `TableNode::empty`. All union fields are `Copy` and keep exact pointer
+    // provenance; callers strip `TAG_DEAD_BIT` only for non-dereferencing
+    // raw-identity comparisons (`gc_identity_bits`).
+    unsafe {
+        match tag {
+            TAG_NIL => LuaValue::Nil,
+            TAG_BOOL => LuaValue::Bool(payload.b),
+            TAG_INT => LuaValue::Int(payload.i),
+            TAG_FLOAT => LuaValue::Float(payload.f),
+            TAG_LIGHT_C => LuaValue::Function(LuaClosure::LightC(payload.light_c)),
+            TAG_LIGHT_UD => LuaValue::LightUserData(payload.lud),
+            TAG_SHORT_STR | TAG_LONG_STR => LuaValue::Str(payload.s),
+            TAG_TABLE => LuaValue::Table(payload.t),
+            TAG_LUA_FN => LuaValue::Function(LuaClosure::Lua(payload.lua_fn)),
+            TAG_C_FN => LuaValue::Function(LuaClosure::C(payload.c_fn)),
+            TAG_USERDATA => LuaValue::UserData(payload.ud),
+            TAG_THREAD => LuaValue::Thread(payload.th),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// One node in a table's hash part (32 bytes = half a 64-byte cache line).
+///
+/// Storing `value` directly as a `LuaValue` avoids tag pack/unpack branches on
+/// hot reads and writes, while packing `key` into `(key_tag, key_payload)`
+/// shrinks the node from 40 bytes to 32 bytes (power-of-two stride, zero
+/// cache-line splits, single-byte `TAG_SHORT_STR` / `TAG_DEAD_BIT` checks).
+#[derive(Clone, Copy)]
+pub struct TableNode {
+    pub value: LuaValue,
+    key_payload: RawPayload,
+    /// Collision-chain offset (positive or negative; zero means end of chain).
+    pub next: i32,
+    /// Key tag; high bit (`TAG_DEAD_BIT`) marks a GC-tombstoned dead key.
+    key_tag: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<TableNode>() == 32);
+
 impl TableNode {
+    #[inline(always)]
     fn empty() -> Self {
         TableNode {
             value: LuaValue::Nil,
-            key: LuaValue::Nil,
+            key_payload: RawPayload { zero: 0 },
             next: 0,
-            dead: false,
+            key_tag: TAG_NIL,
         }
     }
 
+    #[inline(always)]
+    fn val_is_nil(&self) -> bool {
+        matches!(self.value, LuaValue::Nil)
+    }
+
+    #[inline(always)]
+    fn val_is_collectable(&self) -> bool {
+        self.value.is_collectable()
+    }
+
+    #[inline(always)]
+    fn value(&self) -> LuaValue {
+        self.value.load()
+    }
+
+    #[inline(always)]
+    fn set_value(&mut self, v: LuaValue) {
+        self.value = v;
+    }
+
+    #[inline(always)]
+    fn set_value_nil(&mut self) {
+        self.value = LuaValue::Nil;
+    }
+
+    #[inline(always)]
     fn key_is_nil(&self) -> bool {
-        matches!(self.key, LuaValue::Nil)
+        self.key_tag == TAG_NIL
     }
+
+    #[inline(always)]
+    fn key_is_dead(&self) -> bool {
+        (self.key_tag & TAG_DEAD_BIT) != 0
+    }
+
+    #[inline(always)]
+    fn key_is_collectable(&self) -> bool {
+        self.key_tag >= TAG_FIRST_COLLECTABLE && (self.key_tag & TAG_DEAD_BIT) == 0
+    }
+
+    #[inline(always)]
+    fn mark_dead_if_collectable(&mut self) {
+        if (self.key_tag & TAG_DEAD_BIT) == 0 && self.key_tag >= TAG_FIRST_COLLECTABLE {
+            self.key_tag |= TAG_DEAD_BIT;
+        }
+    }
+
+    #[inline(always)]
     fn key_is_int(&self) -> bool {
-        matches!(self.key, LuaValue::Int(_))
+        self.key_tag == TAG_INT
     }
+
+    #[inline(always)]
     fn key_int(&self) -> i64 {
-        if let LuaValue::Int(i) = self.key {
-            i
-        } else {
-            panic!("TableNode::key_int: key is not int")
+        debug_assert_eq!(self.key_tag, TAG_INT);
+        match unpack_value(TAG_INT, self.key_payload) {
+            LuaValue::Int(i) => i,
+            _ => unreachable!(),
         }
     }
-    fn key_is_short_str(&self) -> bool {
-        if self.dead {
-            return false;
-        }
-        if let LuaValue::Str(s) = &self.key {
-            s.is_short()
+
+    #[inline(always)]
+    fn key_short_str(&self) -> Option<GcRef<LuaString>> {
+        if self.key_tag == TAG_SHORT_STR {
+            match unpack_value(TAG_SHORT_STR, self.key_payload) {
+                LuaValue::Str(s) => Some(s),
+                _ => unreachable!(),
+            }
         } else {
-            false
+            None
         }
     }
-    fn key_string(&self) -> &GcRef<LuaString> {
-        if let LuaValue::Str(s) = &self.key {
-            s
-        } else {
-            panic!("TableNode::key_string: key is not a string")
-        }
-    }
+
+    #[inline(always)]
     fn key_value(&self) -> LuaValue {
-        self.key.clone()
+        debug_assert!(!self.key_is_dead());
+        unpack_value(self.key_tag, self.key_payload)
     }
+
+    #[inline(always)]
+    fn dead_key_identity(&self) -> Option<usize> {
+        let raw = unpack_value(self.key_tag & !TAG_DEAD_BIT, self.key_payload);
+        gc_identity_bits(&raw)
+    }
+
+    #[inline(always)]
     fn set_key(&mut self, k: &LuaValue) {
-        self.key = k.clone();
-        self.dead = false;
+        let (tag, payload) = pack_key(k);
+        self.key_tag = tag;
+        self.key_payload = payload;
+    }
+
+    #[inline(always)]
+    fn set_short_str_key(&mut self, s: GcRef<LuaString>) {
+        debug_assert!(s.is_short());
+        self.key_tag = TAG_SHORT_STR;
+        self.key_payload = RawPayload { s };
+    }
+
+    #[inline(always)]
+    fn copy_entry_from(&mut self, src: &TableNode) {
+        self.key_tag = src.key_tag;
+        self.key_payload = src.key_payload;
+        self.value = src.value.load();
     }
 }
 
@@ -322,26 +476,23 @@ pub fn clear_thread_local_pools() {
 fn alloc_node_slice(lsize: u8) -> Box<[TableNode]> {
     let idx = lsize as usize;
     if idx <= NODE_POOL_MAX_LSIZE {
-        if let Some(buf) = SMALL_NODE_POOL.with(|pool| pool.borrow_mut()[idx].pop()) {
+        if let Some(mut buf) = SMALL_NODE_POOL.with(|pool| pool.borrow_mut()[idx].pop()) {
+            buf.fill(TableNode::empty());
             return buf;
         }
     }
     let actual_size = 1usize << lsize;
-    let nodes: Vec<TableNode> = (0..actual_size).map(|_| TableNode::empty()).collect();
-    nodes.into_boxed_slice()
+    vec![TableNode::empty(); actual_size].into_boxed_slice()
 }
 
 #[inline]
-fn recycle_node_slice(mut buf: Box<[TableNode]>, lsize: u8) {
+fn recycle_node_slice(buf: Box<[TableNode]>, lsize: u8) {
     let idx = lsize as usize;
     if idx <= NODE_POOL_MAX_LSIZE && buf.len() == (1usize << idx) {
         let _ = SMALL_NODE_POOL.try_with(|pool| {
             let mut pools = pool.borrow_mut();
             let bucket = &mut pools[idx];
             if bucket.len() < NODE_POOL_CAP {
-                for n in buf.iter_mut() {
-                    *n = TableNode::empty();
-                }
                 bucket.push(buf);
             }
         });
@@ -354,7 +505,8 @@ fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
         return Box::default();
     }
     if len <= ARRAY_POOL_MAX_LEN {
-        if let Some(buf) = SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop()) {
+        if let Some(mut buf) = SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop()) {
+            buf.fill(LuaValue::Nil);
             return buf;
         }
     }
@@ -362,14 +514,13 @@ fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
 }
 
 #[inline]
-fn recycle_array_slice(mut buf: Box<[LuaValue]>) {
+fn recycle_array_slice(buf: Box<[LuaValue]>) {
     let len = buf.len();
     if (1..=ARRAY_POOL_MAX_LEN).contains(&len) {
         let _ = SMALL_ARRAY_POOL.try_with(|pool| {
             let mut pools = pool.borrow_mut();
             let bucket = &mut pools[len - 1];
             if bucket.len() < ARRAY_POOL_CAP {
-                buf.fill(LuaValue::Nil);
                 bucket.push(buf);
             }
         });
@@ -582,14 +733,15 @@ impl TableInner {
     // ── Key equality ───────────────────────────────────────────────────────
 
     fn equal_key(k1: &LuaValue, n2: &TableNode) -> bool {
-        if n2.dead {
+        if n2.key_is_dead() {
             return false;
         }
-        let types_match = std::mem::discriminant(k1) == std::mem::discriminant(&n2.key);
+        let n2_key = n2.key_value();
+        let types_match = std::mem::discriminant(k1) == std::mem::discriminant(&n2_key);
         if !types_match {
             return false;
         }
-        match &n2.key {
+        match &n2_key {
             LuaValue::Nil => true,
             LuaValue::Bool(b) => matches!(k1, LuaValue::Bool(b2) if b == b2),
             LuaValue::Int(ni) => matches!(k1, LuaValue::Int(ki) if ki == ni),
@@ -605,7 +757,7 @@ impl TableInner {
                     false
                 }
             }
-            _ => Self::gc_ptr_eq(k1, &n2.key),
+            _ => Self::gc_ptr_eq(k1, &n2_key),
         }
     }
 
@@ -657,8 +809,8 @@ impl TableInner {
         let mut n = self.main_position(key);
         loop {
             let node = &self.node[n];
-            let matched = if node.dead {
-                match (gc_identity_bits(key), gc_identity_bits(&node.key)) {
+            let matched = if node.key_is_dead() {
+                match (gc_identity_bits(key), node.dead_key_identity()) {
                     (Some(a), Some(b)) => a == b,
                     _ => false,
                 }
@@ -741,10 +893,10 @@ impl TableInner {
         }
         let mut hi = i.saturating_sub(asize as usize);
         while hi < self.node.len() {
-            if !matches!(self.node[hi].value, LuaValue::Nil) {
+            if !self.node[hi].val_is_nil() {
                 return Ok(Some((
                     self.node[hi].key_value(),
-                    self.node[hi].value.clone(),
+                    self.node[hi].value(),
                 )));
             }
             hi += 1;
@@ -820,7 +972,7 @@ impl TableInner {
         while i > 0 {
             i -= 1;
             let n = &self.node[i];
-            if !matches!(n.value, LuaValue::Nil) {
+            if !n.val_is_nil() {
                 if n.key_is_int() {
                     if Self::count_int(n.key_int(), nums) {
                         ause += 1;
@@ -930,10 +1082,12 @@ impl TableInner {
 
         let old_hash_entries: Vec<(LuaValue, LuaValue)> = new_hash_node
             .iter()
-            .filter(|n| !matches!(n.value, LuaValue::Nil))
-            .map(|n| (n.key_value(), n.value.clone()))
+            .filter(|n| !n.val_is_nil())
+            .map(|n| (n.key_value(), n.value()))
             .collect();
-        drop(new_hash_node);
+        if !new_hash_node.is_empty() {
+            recycle_node_slice(new_hash_node, new_hash_lsize);
+        }
         self.reinsert(old_hash_entries)?;
 
         Ok(())
@@ -993,9 +1147,7 @@ impl TableInner {
     }
 
     fn clear_node(&mut self, idx: usize) {
-        self.node[idx].key = LuaValue::Nil;
-        self.node[idx].value = LuaValue::Nil;
-        self.node[idx].next = 0;
+        self.node[idx] = TableNode::empty();
     }
 
     fn remove_hash_node(&mut self, idx: usize) {
@@ -1018,15 +1170,12 @@ impl TableInner {
         }
 
         let next_idx = (idx as isize + next as isize) as usize;
-        let moved_next = self.node[next_idx].next;
-        let moved_key = self.node[next_idx].key_value();
-        let moved_value = self.node[next_idx].value.clone();
-        self.node[idx].key = moved_key;
-        self.node[idx].value = moved_value;
-        self.node[idx].next = if moved_next == 0 {
+        let moved = self.node[next_idx];
+        self.node[idx].copy_entry_from(&moved);
+        self.node[idx].next = if moved.next == 0 {
             0
         } else {
-            let target = next_idx as isize + moved_next as isize;
+            let target = next_idx as isize + moved.next as isize;
             (target - idx as isize) as i32
         };
         self.clear_node(next_idx);
@@ -1065,12 +1214,12 @@ impl TableInner {
             self.set_node_vector(DUMMY_TABLE_INIT_HASH_NODES)?;
             let mp = self.main_position(key);
             self.node[mp].set_key(key);
-            self.node[mp].value = value;
+            self.node[mp].set_value(value);
             return Ok(());
         }
 
         let mp = self.main_position(key);
-        let mp_occupied = self.is_dummy() || !matches!(self.node[mp].value, LuaValue::Nil);
+        let mp_occupied = self.is_dummy() || !self.node[mp].val_is_nil();
         if mp_occupied {
             let f = self.get_free_pos();
             let f = match f {
@@ -1101,18 +1250,15 @@ impl TableInner {
                     prev = (prev as isize + self.node[prev].next as isize) as usize;
                 }
                 self.node[prev].next = (f as isize - prev as isize) as i32;
-                let mp_key = self.node[mp].key_value();
-                let mp_val = self.node[mp].value.clone();
-                let mp_next = self.node[mp].next;
-                self.node[f].key = mp_key;
-                self.node[f].value = mp_val;
-                if mp_next != 0 {
-                    self.node[f].next = mp_next + (mp as isize - f as isize) as i32;
+                let mp_node = self.node[mp];
+                self.node[f].copy_entry_from(&mp_node);
+                if mp_node.next != 0 {
+                    self.node[f].next = mp_node.next + (mp as isize - f as isize) as i32;
                     self.node[mp].next = 0;
                 } else {
                     self.node[f].next = 0;
                 }
-                self.node[mp].value = LuaValue::Nil;
+                self.node[mp].set_value_nil();
             } else {
                 if self.node[mp].next != 0 {
                     let target = (mp as isize + self.node[mp].next as isize) as usize;
@@ -1122,14 +1268,14 @@ impl TableInner {
                 }
                 self.node[mp].next = (f as isize - mp as isize) as i32;
                 self.node[f].set_key(key);
-                debug_assert!(matches!(self.node[f].value, LuaValue::Nil));
-                self.node[f].value = value;
+                debug_assert!(self.node[f].val_is_nil());
+                self.node[f].set_value(value);
                 return Ok(());
             }
         }
         self.node[mp].set_key(key);
-        debug_assert!(matches!(self.node[mp].value, LuaValue::Nil));
-        self.node[mp].value = value;
+        debug_assert!(self.node[mp].val_is_nil());
+        self.node[mp].set_value(value);
         Ok(())
     }
 
@@ -1169,9 +1315,6 @@ impl TableInner {
     /// hash part do we walk the chain. Equivalent in observable
     /// behaviour to `slot_value(get_int_slot(key))`.
     #[inline]
-    // Array reads stay plain copies, unlike hash-node reads: array elements
-    // are moved by bulk shifts whose wide stores cannot forward into the two
-    // 8-byte loads of `LuaValue::load`.
     fn get_int_value(&self, key: i64) -> LuaValue {
         let alimit = self.alimit as u64;
         let uk = key as u64;
@@ -1179,6 +1322,26 @@ impl TableInner {
             return self.array[(key - 1) as usize].clone();
         }
         self.get_int_value_cold(key)
+    }
+
+    #[inline(always)]
+    fn get_int_into(&self, key: i64, dst: &mut LuaValue) -> bool {
+        let alimit = self.alimit as u64;
+        let uk = key as u64;
+        if uk.wrapping_sub(1) < alimit {
+            let slot = &self.array[(key - 1) as usize];
+            if matches!(slot, LuaValue::Nil) {
+                return false;
+            }
+            *dst = slot.load();
+            return true;
+        }
+        let v = self.get_int_value_cold(key);
+        if matches!(v, LuaValue::Nil) {
+            return false;
+        }
+        *dst = v;
+        true
     }
 
     #[cold]
@@ -1198,7 +1361,7 @@ impl TableInner {
         let mut n = self.hash_idx_for_int(key);
         loop {
             if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                return self.node[n].value.load();
+                return self.node[n].value();
             }
             let nx = self.node[n].next;
             if nx == 0 {
@@ -1217,9 +1380,8 @@ impl TableInner {
         }
         let mut n = self.hashpow2_idx(key.hash());
         loop {
-            if self.node[n].key_is_short_str() {
-                let ks = self.node[n].key_string();
-                if lua_string_content_eq(ks, key) {
+            if let Some(ks) = self.node[n].key_short_str() {
+                if lua_string_content_eq(&ks, key) {
                     return TableSlotRef::Hash(n);
                 }
             }
@@ -1256,18 +1418,16 @@ impl TableInner {
             self.set_node_vector(DUMMY_TABLE_INIT_HASH_NODES)?;
             let mp = self.hashpow2_idx(key.hash());
             let slot = &mut self.node[mp];
-            slot.key = LuaValue::Str(key);
-            slot.dead = false;
-            slot.value = value.load();
+            slot.set_short_str_key(key);
+            slot.set_value(value.load());
             let delta = self.buffer_bytes() as isize - before as isize;
             return Ok(ShortStrSetOutcome::InsertedResized(delta));
         }
         let mp = self.hashpow2_idx(key.hash());
-        if matches!(self.node[mp].value, LuaValue::Nil) {
+        if self.node[mp].val_is_nil() {
             let slot = &mut self.node[mp];
-            slot.key = LuaValue::Str(key);
-            slot.dead = false;
-            slot.value = value.load();
+            slot.set_short_str_key(key);
+            slot.set_value(value.load());
             return Ok(ShortStrSetOutcome::InsertedNoResize);
         }
         let f = match self.get_free_pos() {
@@ -1292,22 +1452,17 @@ impl TableInner {
                 prev = (prev as isize + self.node[prev].next as isize) as usize;
             }
             self.node[prev].next = (f as isize - prev as isize) as i32;
-            let mp_key = self.node[mp].key.load();
-            let mp_val = self.node[mp].value.load();
-            let mp_next = self.node[mp].next;
-            self.node[f].key = mp_key;
-            self.node[f].dead = false;
-            self.node[f].value = mp_val;
-            if mp_next != 0 {
-                self.node[f].next = mp_next + (mp as isize - f as isize) as i32;
+            let mp_node = self.node[mp];
+            self.node[f].copy_entry_from(&mp_node);
+            if mp_node.next != 0 {
+                self.node[f].next = mp_node.next + (mp as isize - f as isize) as i32;
                 self.node[mp].next = 0;
             } else {
                 self.node[f].next = 0;
             }
             let slot = &mut self.node[mp];
-            slot.key = LuaValue::Str(key);
-            slot.dead = false;
-            slot.value = value.load();
+            slot.set_short_str_key(key);
+            slot.set_value(value.load());
         } else {
             if self.node[mp].next != 0 {
                 let target = (mp as isize + self.node[mp].next as isize) as usize;
@@ -1317,10 +1472,9 @@ impl TableInner {
             }
             self.node[mp].next = (f as isize - mp as isize) as i32;
             let slot = &mut self.node[f];
-            slot.key = LuaValue::Str(key);
-            slot.dead = false;
-            debug_assert!(matches!(slot.value, LuaValue::Nil));
-            slot.value = value.load();
+            slot.set_short_str_key(key);
+            debug_assert!(slot.val_is_nil());
+            slot.set_value(value.load());
         }
         Ok(ShortStrSetOutcome::InsertedNoResize)
     }
@@ -1380,10 +1534,9 @@ impl TableInner {
         }
         let mut n = self.hashpow2_idx(key.hash());
         loop {
-            if self.node[n].key_is_short_str() {
-                let ks = self.node[n].key_string();
-                if lua_string_content_eq(ks, key) {
-                    self.node[n].value = value;
+            if let Some(ks) = self.node[n].key_short_str() {
+                if lua_string_content_eq(&ks, key) {
+                    self.node[n].set_value(value);
                     return Ok(());
                 }
             }
@@ -1414,7 +1567,7 @@ impl TableInner {
             let mut n = self.hash_idx_for_int(key);
             loop {
                 if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                    self.node[n].value = value;
+                    self.node[n].set_value(value);
                     return Ok(());
                 }
                 let nx = self.node[n].next;
@@ -1439,13 +1592,12 @@ impl TableInner {
         }
         let mut n = self.hashpow2_idx(key.hash());
         loop {
-            if self.node[n].key_is_short_str() {
-                let ks = self.node[n].key_string();
-                if lua_string_content_eq(ks, key) {
-                    if matches!(self.node[n].value, LuaValue::Nil) {
+            if let Some(ks) = self.node[n].key_short_str() {
+                if lua_string_content_eq(&ks, key) {
+                    if self.node[n].val_is_nil() {
                         return Err(value);
                     }
-                    self.node[n].value = value;
+                    self.node[n].set_value(value);
                     return Ok(());
                 }
             }
@@ -1484,10 +1636,10 @@ impl TableInner {
             let mut n = self.hash_idx_for_int(key);
             loop {
                 if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                    if matches!(self.node[n].value, LuaValue::Nil) {
+                    if self.node[n].val_is_nil() {
                         return Err(value);
                     }
-                    self.node[n].value = value;
+                    self.node[n].set_value(value);
                     return Ok(());
                 }
                 let nx = self.node[n].next;
@@ -1507,6 +1659,31 @@ impl TableInner {
     /// equality wins almost every comparison; the byte-equality fallback
     /// handles the rare cross-interning-table path. Callers must ensure
     /// `key.is_short()` before dispatching here.
+    #[inline(always)]
+    fn get_str_into(&self, key: &GcRef<LuaString>, dst: &mut LuaValue) -> bool {
+        debug_assert!(key.is_short());
+        if self.is_dummy() {
+            return false;
+        }
+        let mut n = self.hashpow2_idx(key.hash());
+        loop {
+            if let Some(ks) = self.node[n].key_short_str() {
+                if lua_string_content_eq(&ks, key) {
+                    if self.node[n].val_is_nil() {
+                        return false;
+                    }
+                    *dst = self.node[n].value.load();
+                    return true;
+                }
+            }
+            let nx = self.node[n].next;
+            if nx == 0 {
+                return false;
+            }
+            n = (n as isize + nx as isize) as usize;
+        }
+    }
+
     #[inline]
     fn get_str_value(&self, key: &GcRef<LuaString>) -> LuaValue {
         debug_assert!(key.is_short());
@@ -1515,10 +1692,9 @@ impl TableInner {
         }
         let mut n = self.hashpow2_idx(key.hash());
         loop {
-            if self.node[n].key_is_short_str() {
-                let ks = self.node[n].key_string();
-                if lua_string_content_eq(ks, key) {
-                    return self.node[n].value.load();
+            if let Some(ks) = self.node[n].key_short_str() {
+                if lua_string_content_eq(&ks, key) {
+                    return self.node[n].value();
                 }
             }
             let nx = self.node[n].next;
@@ -1570,7 +1746,7 @@ impl TableInner {
     fn slot_value(&self, slot: TableSlotRef) -> LuaValue {
         match slot {
             TableSlotRef::Array(i) => self.array[i].clone(),
-            TableSlotRef::Hash(i) => self.node[i].value.load(),
+            TableSlotRef::Hash(i) => self.node[i].value(),
             TableSlotRef::Absent => LuaValue::Nil,
         }
     }
@@ -1588,7 +1764,7 @@ impl TableInner {
                 Ok(())
             }
             TableSlotRef::Hash(i) => {
-                self.node[i].value = value;
+                self.node[i].set_value(value);
                 Ok(())
             }
         }
@@ -1629,7 +1805,7 @@ impl TableInner {
                 Ok(())
             }
             TableSlotRef::Hash(i) => {
-                self.node[i].value = value;
+                self.node[i].set_value(value);
                 Ok(())
             }
         }
@@ -1685,7 +1861,7 @@ impl TableInner {
             let mut n = self.hash_idx_for_int(key);
             loop {
                 if self.node[n].key_is_int() && self.node[n].key_int() == key {
-                    self.node[n].value = value;
+                    self.node[n].set_value(value);
                     return Ok(());
                 }
                 let nx = self.node[n].next;
@@ -1792,6 +1968,10 @@ impl TableInner {
                 return limit as u64;
             }
             let real = self.real_asize();
+            if limit + 1 < real && matches!(self.array[(limit + 1) as usize], LuaValue::Nil) {
+                self.alimit = limit + 1;
+                return (limit + 1) as u64;
+            }
             if matches!(self.array[(real - 1) as usize], LuaValue::Nil) {
                 let old_alimit = self.alimit;
                 let boundary = Self::bin_search(&self.array, old_alimit, real);
@@ -1804,14 +1984,188 @@ impl TableInner {
             limit == self.real_asize()
                 && (limit == 0 || !matches!(self.array[(limit - 1) as usize], LuaValue::Nil))
         );
+        if self.is_dummy() {
+            return limit as u64;
+        }
         let next_key = (limit as i64).saturating_add(1);
         let next_slot = self.get_int_slot(next_key);
         let next_empty = matches!(next_slot, TableSlotRef::Absent)
             || matches!(self.slot_value(next_slot), LuaValue::Nil);
-        if self.is_dummy() || next_empty {
+        if next_empty {
             return limit as u64;
         }
         self.hash_search(limit as u64)
+    }
+}
+
+// ── TableCell ──────────────────────────────────────────────────────────────────
+
+/// Single-threaded interior-mutability cell for [`TableInner`].
+///
+/// `LuaTable` is `!Sync` and its non-callback methods never re-enter `self`, so
+/// release builds avoid `RefCell`'s per-access borrow counter updates and drop
+/// guards (which also spilled `LuaValue` returns to the stack across `Ref::drop`).
+/// Debug builds retain a live borrow counter to trap any accidental re-entry.
+struct TableCell {
+    value: UnsafeCell<TableInner>,
+    #[cfg(debug_assertions)]
+    borrows: Cell<isize>,
+}
+
+#[cfg(debug_assertions)]
+struct TableRef<'a> {
+    ptr: &'a TableInner,
+    borrows: &'a Cell<isize>,
+}
+
+#[cfg(debug_assertions)]
+impl std::ops::Deref for TableRef<'_> {
+    type Target = TableInner;
+    #[inline(always)]
+    fn deref(&self) -> &TableInner {
+        self.ptr
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for TableRef<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.borrows.set(self.borrows.get() - 1);
+    }
+}
+
+#[cfg(debug_assertions)]
+struct TableRefMut<'a> {
+    ptr: &'a mut TableInner,
+    borrows: &'a Cell<isize>,
+}
+
+#[cfg(debug_assertions)]
+impl std::ops::Deref for TableRefMut<'_> {
+    type Target = TableInner;
+    #[inline(always)]
+    fn deref(&self) -> &TableInner {
+        self.ptr
+    }
+}
+
+#[cfg(debug_assertions)]
+impl std::ops::DerefMut for TableRefMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut TableInner {
+        self.ptr
+    }
+}
+
+#[cfg(debug_assertions)]
+impl Drop for TableRefMut<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.borrows.set(0);
+    }
+}
+
+#[cfg(not(debug_assertions))]
+struct TableRef<'a>(&'a TableInner);
+
+#[cfg(not(debug_assertions))]
+impl std::ops::Deref for TableRef<'_> {
+    type Target = TableInner;
+    #[inline(always)]
+    fn deref(&self) -> &TableInner {
+        self.0
+    }
+}
+
+#[cfg(not(debug_assertions))]
+struct TableRefMut<'a>(&'a mut TableInner);
+
+#[cfg(not(debug_assertions))]
+impl std::ops::Deref for TableRefMut<'_> {
+    type Target = TableInner;
+    #[inline(always)]
+    fn deref(&self) -> &TableInner {
+        self.0
+    }
+}
+
+#[cfg(not(debug_assertions))]
+impl std::ops::DerefMut for TableRefMut<'_> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut TableInner {
+        self.0
+    }
+}
+
+impl TableCell {
+    #[inline(always)]
+    fn new(inner: TableInner) -> Self {
+        TableCell {
+            value: UnsafeCell::new(inner),
+            #[cfg(debug_assertions)]
+            borrows: Cell::new(0),
+        }
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn borrow(&self) -> TableRef<'_> {
+        #[cfg(debug_assertions)]
+        {
+            let b = self.borrows.get();
+            assert!(b >= 0, "TableCell::borrow while mutably borrowed");
+            self.borrows.set(b + 1);
+        }
+        // SAFETY: `LuaTable` is `!Sync`, no `LuaTable` method holds a
+        // `TableCell` borrow across user-supplied callbacks or re-entrant
+        // calls back into `LuaTable`, and debug builds enforce the borrow
+        // counter above.
+        let ptr = unsafe { &*self.value.get() };
+        #[cfg(debug_assertions)]
+        {
+            TableRef {
+                ptr,
+                borrows: &self.borrows,
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            TableRef(ptr)
+        }
+    }
+
+    #[allow(unsafe_code)]
+    #[inline(always)]
+    fn borrow_mut(&self) -> TableRefMut<'_> {
+        #[cfg(debug_assertions)]
+        {
+            let b = self.borrows.get();
+            assert!(b == 0, "TableCell::borrow_mut while already borrowed ({b})");
+            self.borrows.set(-1);
+        }
+        // SAFETY: `LuaTable` is `!Sync`, no `LuaTable` method holds a
+        // `TableCell` borrow across user-supplied callbacks or re-entrant
+        // calls back into `LuaTable`, and debug builds enforce the borrow
+        // counter above.
+        let ptr = unsafe { &mut *self.value.get() };
+        #[cfg(debug_assertions)]
+        {
+            TableRefMut {
+                ptr,
+                borrows: &self.borrows,
+            }
+        }
+        #[cfg(not(debug_assertions))]
+        {
+            TableRefMut(ptr)
+        }
+    }
+}
+
+impl std::fmt::Debug for TableCell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.borrow(), f)
     }
 }
 
@@ -1821,10 +2175,9 @@ impl TableInner {
 ///
 /// All public methods take `&self` so the type works through
 /// `GcRef<LuaTable>` (which only dereferences to a shared borrow).
-/// Mutations are routed through an internal [`RefCell`].
 #[derive(Debug)]
 pub struct LuaTable {
-    inner: RefCell<TableInner>,
+    inner: TableCell,
     /// `Cell`, not `RefCell`: `GcRef` is `Copy`, so get/set need no borrow
     /// flag — 8 bytes instead of 16, and `has_metatable` is just an
     /// `is_some()` on the loaded value rather than a separate cached bool.
@@ -1845,7 +2198,7 @@ impl std::fmt::Debug for TableInner {
 impl Default for LuaTable {
     fn default() -> Self {
         LuaTable {
-            inner: RefCell::new(TableInner::new()),
+            inner: TableCell::new(TableInner::new()),
             metatable: Cell::new(None),
             weak_mode: Cell::new(0),
         }
@@ -1881,7 +2234,7 @@ impl LuaTable {
         let extra_bytes = array.len() * std::mem::size_of::<LuaValue>()
             + node.len() * std::mem::size_of::<TableNode>();
         slot.write(LuaTable {
-            inner: RefCell::new(TableInner {
+            inner: TableCell::new(TableInner {
                 flags: TableFlags(0x7F),
                 lsizenode,
                 alimit: array_size,
@@ -1893,12 +2246,6 @@ impl LuaTable {
             weak_mode: Cell::new(0),
         });
         Ok(extra_bytes)
-    }
-
-    /// Borrow inner storage for read access. Intended for advanced
-    /// callers (e.g. the GC trace impl); prefer the typed methods.
-    pub fn with_inner<R>(&self, f: impl FnOnce(&TableInner) -> R) -> R {
-        f(&self.inner.borrow())
     }
 
     /// Bytes of heap-allocated buffer backing this table's array and node
@@ -1944,6 +2291,14 @@ impl LuaTable {
         inner.get_int_value(key)
     }
 
+    /// Write the non-nil value at integer key `key` directly into `dst`,
+    /// returning `true` on hit and `false` when the slot is nil/absent.
+    #[inline(always)]
+    pub fn try_get_int_into(&self, key: i64, dst: &mut LuaValue) -> bool {
+        let inner = self.inner.borrow();
+        inner.get_int_into(key, dst)
+    }
+
     /// Read by string key. Despite the name (kept for compatibility
     /// with the old API), this dispatches internally to either the
     /// short- or long-string path; passing a long string is safe. The
@@ -1962,12 +2317,31 @@ impl LuaTable {
         }
     }
 
+    /// Write the non-nil value at string key `k` directly into `dst`,
+    /// returning `true` on hit and `false` when the slot is nil/absent.
+    #[inline(always)]
+    pub fn try_get_short_str_into(&self, k: &GcRef<LuaString>, dst: &mut LuaValue) -> bool {
+        let inner = self.inner.borrow();
+        if k.is_short() {
+            inner.get_str_into(k, dst)
+        } else {
+            let slot = inner.get_str_slot(k);
+            let v = inner.slot_value(slot);
+            if matches!(v, LuaValue::Nil) {
+                false
+            } else {
+                *dst = v;
+                true
+            }
+        }
+    }
+
     /// Read by raw byte-string key. Linear scan over the hash part —
     /// rarely-used helper for callers that don't have a `GcRef<LuaString>`
     /// handle.
     pub fn get_str_bytes(&self, key_bytes: &[u8]) -> LuaValue {
         let mut found = LuaValue::Nil;
-        self.for_each_entry(|k, v| {
+        self.for_each_entry_internal(|k, v| {
             if !matches!(found, LuaValue::Nil) {
                 return;
             }
@@ -2237,7 +2611,7 @@ impl LuaTable {
             }
         }
         for node in inner.node.iter() {
-            if !matches!(node.value, LuaValue::Nil) {
+            if !node.val_is_nil() {
                 n += 1;
             }
         }
@@ -2310,7 +2684,8 @@ impl LuaTable {
     /// matching but is never dereferenced again. Takes the inner borrow
     /// mutably; safe because the marker queues children instead of
     /// recursing, so a table's own trace never re-enters it.
-    pub fn trace_entries_with_clearkey(&self, mut f: impl FnMut(&LuaValue)) {
+    #[inline]
+    pub(crate) fn trace_entries_with_clearkey(&self, mut f: impl FnMut(&LuaValue)) {
         let mut inner = self.inner.borrow_mut();
         for v in inner.array.iter() {
             if !matches!(v, LuaValue::Nil) {
@@ -2318,18 +2693,22 @@ impl LuaTable {
             }
         }
         for node in inner.node.iter_mut() {
-            if matches!(node.value, LuaValue::Nil) {
-                if !node.dead && gc_identity_bits(&node.key).is_some() {
-                    node.dead = true;
-                }
+            if node.val_is_nil() {
+                node.mark_dead_if_collectable();
             } else {
-                f(&node.key);
-                f(&node.value);
+                if node.key_is_collectable() {
+                    let k = node.key_value();
+                    f(&k);
+                }
+                if node.val_is_collectable() {
+                    let v = node.value();
+                    f(&v);
+                }
             }
         }
     }
 
-    pub fn for_each_entry(&self, mut f: impl FnMut(&LuaValue, &LuaValue)) {
+    pub(crate) fn for_each_entry_internal(&self, mut f: impl FnMut(&LuaValue, &LuaValue)) {
         let inner = self.inner.borrow();
         for (i, v) in inner.array.iter().enumerate() {
             if !matches!(v, LuaValue::Nil) {
@@ -2338,9 +2717,35 @@ impl LuaTable {
             }
         }
         for node in inner.node.iter() {
-            if !matches!(node.value, LuaValue::Nil) {
-                f(&node.key, &node.value);
+            if !node.val_is_nil() {
+                let k = node.key_value();
+                let v = node.value();
+                f(&k, &v);
             }
+        }
+    }
+
+    /// Visit every non-nil `(key, value)` entry. Snapshots entries before
+    /// invoking `f` so arbitrary caller callbacks may safely inspect or mutate
+    /// the table without aliasing `TableInner`.
+    pub fn for_each_entry(&self, mut f: impl FnMut(&LuaValue, &LuaValue)) {
+        let snapshot: Vec<(LuaValue, LuaValue)> = {
+            let inner = self.inner.borrow();
+            let mut entries = Vec::new();
+            for (i, v) in inner.array.iter().enumerate() {
+                if !matches!(v, LuaValue::Nil) {
+                    entries.push((LuaValue::Int((i + 1) as i64), v.load()));
+                }
+            }
+            for node in inner.node.iter() {
+                if !node.val_is_nil() {
+                    entries.push((node.key_value(), node.value()));
+                }
+            }
+            entries
+        };
+        for (k, v) in &snapshot {
+            f(k, v);
         }
     }
 
@@ -2406,15 +2811,13 @@ impl LuaTable {
         }
         let mut i = 0;
         while i < inner.node.len() {
-            let v = inner.node[i].value.clone();
-            if matches!(v, LuaValue::Nil) {
-                if !inner.node[i].dead && gc_identity_bits(&inner.node[i].key).is_some() {
-                    inner.node[i].dead = true;
-                }
+            if inner.node[i].val_is_nil() {
+                inner.node[i].mark_dead_if_collectable();
                 i += 1;
                 continue;
             }
-            let k = inner.node[i].key.clone();
+            let v = inner.node[i].value();
+            let k = inner.node[i].key_value();
             if weak_v && value_is_dead_collectable(&v, is_value_reachable) {
                 inner.clear_dead_hash_node(i);
                 continue;
@@ -2458,11 +2861,12 @@ impl LuaTable {
         let inner = self.inner.borrow();
         let mut out = Vec::new();
         for node in inner.node.iter() {
-            if matches!(node.value, LuaValue::Nil) {
+            if node.val_is_nil() {
                 continue;
             }
-            if !value_is_dead_collectable(&node.key, is_reachable) {
-                out.push(node.value.clone());
+            let k = node.key_value();
+            if !value_is_dead_collectable(&k, is_reachable) {
+                out.push(node.value());
             }
         }
         for (i, v) in inner.array.iter().enumerate() {
@@ -2597,12 +3001,12 @@ fn collectable_identity(v: &LuaValue) -> Option<usize> {
 fn extract_weak_mode(mt: &LuaTable) -> u8 {
     let inner = mt.inner.borrow();
     for node in inner.node.iter() {
-        if node.dead {
+        if node.key_is_dead() {
             continue;
         }
-        if let LuaValue::Str(ks) = &node.key {
+        if let LuaValue::Str(ks) = node.key_value() {
             if ks.as_bytes() == b"__mode" {
-                if let LuaValue::Str(vs) = &node.value {
+                if let LuaValue::Str(vs) = node.value() {
                     let bytes = vs.as_bytes();
                     let mut mode = 0u8;
                     if bytes.iter().any(|b| *b == b'k') {

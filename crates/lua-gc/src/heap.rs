@@ -1067,6 +1067,17 @@ impl<T: ?Sized> AsRef<T> for Gc<T> {
 pub trait Trace {
     fn trace(&self, m: &mut Marker);
 
+    /// Whether tracing this value can reach any outgoing `Gc` references.
+    /// Leaf types (such as strings) override this to `false` so the marker
+    /// blackens them inline without pushing to the gray queue.
+    #[inline(always)]
+    fn has_children() -> bool
+    where
+        Self: Sized,
+    {
+        true
+    }
+
     /// Concrete Rust type name for diagnostic/testC telemetry
     /// ([`Heap::type_name_count`]). Collector behavior must not branch on
     /// this. The default covers container blanket impls, which are never
@@ -1224,7 +1235,99 @@ impl Marker {
     #[inline]
     pub fn mark<T: Trace + 'static>(&mut self, gc: Gc<T>) {
         let ptr: NonNull<GcBox<dyn Trace>> = gc.ptr;
-        self.mark_box(ptr, gc.header(), gc.identity());
+        if T::has_children() {
+            self.mark_box(ptr, gc.header(), gc.identity());
+        } else {
+            self.mark_leaf(ptr, gc.header(), gc.identity());
+        }
+    }
+
+    #[inline]
+    fn mark_leaf(&mut self, ptr: NonNull<GcBox<dyn Trace>>, header: &GcHeader, id: usize) {
+        debug_assert!(
+            !header.flag(HDR_FREED),
+            "GC marker reached a quarantined (swept) object at {id:#x}"
+        );
+        match self.mode {
+            MarkerMode::Full => {
+                if header.collected() {
+                    if header.color.get().is_white() {
+                        header.color.set(Color::Black);
+                        let age = header.age.get();
+                        self.stats.marked += 1;
+                        self.stats.traced += 1;
+                        if age.is_old() {
+                            self.stats.marked_old += 1;
+                            self.stats.traced_old += 1;
+                        } else {
+                            self.stats.marked_young += 1;
+                            self.stats.traced_young += 1;
+                        }
+                    }
+                    return;
+                }
+            }
+            MarkerMode::FullFlag => {
+                let f = header.flags.get();
+                if (f & HDR_CYCLE_MARKED) == 0 {
+                    header.flags.set(f | HDR_CYCLE_MARKED);
+                    if !header.collected() {
+                        self.cycle_marked.push(ptr);
+                    }
+                    let age = header.age.get();
+                    self.stats.marked += 1;
+                    self.stats.traced += 1;
+                    if age.is_old() {
+                        self.stats.marked_old += 1;
+                        self.stats.traced_old += 1;
+                    } else {
+                        self.stats.marked_young += 1;
+                        self.stats.traced_young += 1;
+                    }
+                }
+                return;
+            }
+            MarkerMode::Minor => {
+                if header.collected() {
+                    let age = header.age.get();
+                    if !age.is_old() {
+                        if header.color.get().is_white() {
+                            header.color.set(Color::Black);
+                            self.stats.marked += 1;
+                            self.stats.marked_young += 1;
+                            self.stats.traced += 1;
+                            self.stats.traced_young += 1;
+                        }
+                        return;
+                    }
+                }
+            }
+            MarkerMode::MarkOnly => {
+                self.mark_box_visited_set(ptr, header, id);
+                return;
+            }
+        }
+        let f = header.flags.get();
+        if (f & HDR_CYCLE_MARKED) == 0 {
+            header.flags.set(f | HDR_CYCLE_MARKED);
+            self.cycle_marked.push(ptr);
+            let age = header.age.get();
+            self.stats.marked += 1;
+            if age.is_old() {
+                self.stats.marked_old += 1;
+            } else {
+                self.stats.marked_young += 1;
+            }
+            if self.should_trace_age(age) {
+                header.color.set(Color::Black);
+                self.stats.traced += 1;
+                if age.is_old() {
+                    self.stats.traced_old += 1;
+                } else {
+                    self.stats.traced_young += 1;
+                }
+            }
+        }
     }
 
     fn mark_box(&mut self, ptr: NonNull<GcBox<dyn Trace>>, header: &GcHeader, id: usize) {
@@ -3131,6 +3234,7 @@ impl Heap {
                 Some(p) => p,
                 None => break,
             };
+            let traced_before = marker.stats.traced;
             unsafe {
                 let bx = next.as_ref();
                 marker.stats.traced += 1;
@@ -3144,8 +3248,9 @@ impl Heap {
                 }
                 bx.value.trace(marker);
             }
-            work += 1;
-            budget -= 1;
+            let delta = marker.stats.traced - traced_before;
+            work += delta;
+            budget -= delta as isize;
         }
         work
     }

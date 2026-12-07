@@ -89,7 +89,7 @@ fn plain_table_at(state: &mut LuaState, idx: i32) -> Option<GcRef<LuaTable>> {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn raw_set_int(
     state: &mut LuaState,
     tbl: GcRef<LuaTable>,
@@ -135,11 +135,13 @@ pub fn insert(state: &mut LuaState) -> Result<usize, LuaError> {
             }
             if let Some(tbl) = plain_table {
                 let value = state.value_at(3);
-                let mut i = e;
-                while i > pos {
-                    let shifted = tbl.get_int(i - 1);
-                    raw_set_int(state, tbl, i, shifted)?;
-                    i -= 1;
+                if !tbl.try_shift_array_up(pos, e) {
+                    let mut i = e;
+                    while i > pos {
+                        let shifted = tbl.get_int(i - 1);
+                        raw_set_int(state, tbl, i, shifted)?;
+                        i -= 1;
+                    }
                 }
                 raw_set_int(state, tbl, pos, value)?;
                 state.pop_n(1);
@@ -207,6 +209,10 @@ pub fn remove(state: &mut LuaState) -> Result<usize, LuaError> {
     // arithmetic operation; our index_to_value is a function call with
     // branches, so this saves ~2N index resolutions for shift count N.
     if let Some(tbl) = plain_table_at(state, 1) {
+        if let Some(result) = tbl.try_shift_array_down(pos, size) {
+            state.push(result);
+            return Ok(1);
+        }
         let result = tbl.get_int(pos);
         state.push(result);
         while pos < size {

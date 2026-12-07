@@ -1921,6 +1921,51 @@ impl LuaTable {
         self.inner.borrow().array.len()
     }
 
+    /// Shift 1-based array slots `pos..end` up by one into `pos+1..=end`
+    /// when the entire range lies in the array part. Returns `false` if any
+    /// slot lies outside the array part.
+    pub fn try_shift_array_up(&self, pos: i64, end: i64) -> bool {
+        if pos < 1 || end < pos {
+            return false;
+        }
+        let Ok(end_u) = usize::try_from(end) else {
+            return false;
+        };
+        let mut inner = self.inner.borrow_mut();
+        if end_u > inner.array.len() {
+            return false;
+        }
+        if end_u as u32 > inner.alimit {
+            inner.set_limit_to_size();
+        }
+        let start = (pos - 1) as usize;
+        inner.array.copy_within(start..end_u - 1, start + 1);
+        true
+    }
+
+    /// Remove 1-based slot `pos`, shift `pos+1..=size` down by one, and write
+    /// `nil` to slot `size` when the entire range lies in the array part.
+    pub fn try_shift_array_down(&self, pos: i64, size: i64) -> Option<LuaValue> {
+        if pos < 1 || size < pos {
+            return None;
+        }
+        let Ok(size_u) = usize::try_from(size) else {
+            return None;
+        };
+        let mut inner = self.inner.borrow_mut();
+        if size_u > inner.array.len() {
+            return None;
+        }
+        if size_u as u32 > inner.alimit {
+            inner.set_limit_to_size();
+        }
+        let start = (pos - 1) as usize;
+        let removed = inner.array[start].load();
+        inner.array.copy_within(start + 1..size_u, start);
+        inner.array[size_u - 1] = LuaValue::Nil;
+        Some(removed)
+    }
+
     /// Total occupied slots (array + hash) — used for legacy
     /// `len()` callers; prefer `getn` for the Lua `#` operator.
     pub fn len(&self) -> usize {

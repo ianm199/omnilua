@@ -1929,6 +1929,11 @@ pub struct GlobalState {
     /// repeat push of the same light C function skips the registry scan.
     pub c_function_index: std::collections::HashMap<usize, LuaCFnPtr>,
 
+    /// Registered `ipairs` iterator function indices for VM `OP_TFORCALL`
+    /// specialization (`ipairs_aux` for 5.3+, `ipairs_aux_raw` for 5.1/5.2).
+    pub ipairs_aux_id: Option<LuaCFnPtr>,
+    pub ipairs_aux_raw_id: Option<LuaCFnPtr>,
+
     /// Owns the allgc intrusive list and runs collections. Starts paused;
     /// `new_state` unpauses it once the state is fully initialized, after
     /// which `step` runs during VM dispatch.
@@ -2371,6 +2376,15 @@ pub struct LuaState {
     /// `GlobalState.c_functions` table so `precall_c` avoids borrowing
     /// `GlobalState` on every C call.
     pub(crate) bare_c_fns: Vec<Option<LuaCFunction>>,
+
+    /// Cached `ipairs` iterator function indices for `OP_TFORCALL` fast path
+    /// without borrowing `GlobalState` or keeping extra live locals in `execute`.
+    pub(crate) cached_ipairs_aux_id: usize,
+    pub(crate) cached_ipairs_aux_raw_id: usize,
+
+    /// Cached `"__index"` tag-method string (`GlobalState.tmname[Index]`),
+    /// avoiding a `RefCell<GlobalState>` borrow on every metatable lookup.
+    pub(crate) cached_tm_index: Option<GcRef<LuaString>>,
 }
 
 impl LuaState {
@@ -2386,6 +2400,24 @@ impl LuaState {
     /// Access the process-wide `GlobalState` mutably.
     pub fn global_mut(&self) -> std::cell::RefMut<'_, GlobalState> {
         self.global.borrow_mut()
+    }
+
+    /// Resolve `"__index"` tag-method string without borrowing `GlobalState` on
+    /// cache hits.
+    #[inline(always)]
+    pub(crate) fn tm_index_name(&mut self) -> GcRef<LuaString> {
+        if let Some(s) = self.cached_tm_index {
+            return s;
+        }
+        self.tm_index_name_cold()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tm_index_name_cold(&mut self) -> GcRef<LuaString> {
+        let s = self.global.borrow().tmname[TagMethod::Index as usize];
+        self.cached_tm_index = Some(s);
+        s
     }
 
     /// Resolve a `LuaCFnPtr` registry index to its bare C function pointer
@@ -3466,6 +3498,16 @@ impl LuaState {
     /// functions) an already-registered identical `f` is reused; otherwise a
     /// fresh slot is always allocated, since closures with upvalues must not
     /// share identity.
+    pub fn set_ipairs_aux_ids(&mut self, id: LuaCFnPtr, raw_id: LuaCFnPtr) {
+        {
+            let mut g = self.global_mut();
+            g.ipairs_aux_id = Some(id);
+            g.ipairs_aux_raw_id = Some(raw_id);
+        }
+        self.cached_ipairs_aux_id = id;
+        self.cached_ipairs_aux_raw_id = raw_id;
+    }
+
     pub fn register_c_function(&mut self, f: LuaCFunction, dedup: bool) -> LuaCFnPtr {
         let mut g = self.global_mut();
         let addr = f as usize;
@@ -6432,6 +6474,9 @@ pub fn new_thread(state: &mut LuaState, initial_body: Option<LuaValue>) -> Resul
         cached_thread_id: reserved_id,
         gc_check_needed: false,
         bare_c_fns: Vec::new(),
+        cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
+        cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
+        cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
     };
 
     preinit_thread(&mut new_thread, global_rc);
@@ -6656,6 +6701,8 @@ pub fn new_state() -> Option<LuaState> {
         test_warn_buffer: Vec::new(),
         c_functions: Vec::new(),
         c_function_index: std::collections::HashMap::new(),
+        ipairs_aux_id: None,
+        ipairs_aux_raw_id: None,
         heap,
         cross_thread_upvals: std::collections::HashMap::new(),
         suspended_parent_stacks: Vec::new(),
@@ -6713,6 +6760,9 @@ pub fn new_state() -> Option<LuaState> {
         cached_thread_id: 0,
         gc_check_needed: false,
         bare_c_fns: Vec::new(),
+        cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
+        cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
+        cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
     };
 
     preinit_thread(&mut main_thread, global_rc.clone());

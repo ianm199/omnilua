@@ -2005,6 +2005,47 @@ mod raw_op {
     pub const VARARGPACK: u32 = OpCode::VarArgPack as u32;
 }
 
+#[inline(never)]
+fn tforcall_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    ra: StackIdx,
+    nresults: i32,
+    savedpc: u32,
+    tfor_55: bool,
+    trap: &mut bool,
+    base: &mut StackIdx,
+) -> Result<(), LuaError> {
+    if tfor_55 {
+        let src = ra.0 as usize;
+        let func = state.stack[src].val.load();
+        let state_val = state.stack[src + 1].val.load();
+        let control = state.stack[src + 3].val.load();
+        state.stack[src + 3].val = func;
+        state.stack[src + 4].val = state_val;
+        state.stack[src + 5].val = control;
+        state.set_top(ra + 6);
+        state.set_ci_savedpc(ci, savedpc);
+        if !state.call_known_c_at(ra + 3, nresults)? {
+            state.call_at(ra + 3, nresults)?;
+        }
+    } else {
+        let src = ra.0 as usize;
+        let dst = src + 4;
+        for k in 0..3usize {
+            state.stack[dst + k].val = state.stack[src + k].val.load();
+        }
+        state.set_top(ra + 4 + 3);
+        state.set_ci_savedpc(ci, savedpc);
+        if !state.call_known_c_at(ra + 4, nresults)? {
+            state.call_at(ra + 4, nresults)?;
+        }
+    }
+    *trap = state.ci_trap(ci);
+    *base = state.ci_base(ci);
+    Ok(())
+}
+
 #[cold]
 #[inline(never)]
 fn invalid_opcode(raw: u32) -> ! {
@@ -2037,8 +2078,8 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                 let ci_ref = &state.call_info[ci_slot];
                 (ci_ref.func, ci_ref.saved_pc() as usize)
             };
-            let cl = match state.stack[func_idx.0 as usize].val {
-                LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) => c,
+            let cl = match &state.stack[func_idx.0 as usize].val {
+                LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) => *c,
                 _ => {
                     return Err(LuaError::runtime(format_args!(
                         "internal: execute called on non-Lua frame"
@@ -2187,32 +2228,32 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         let key = constants[i.arg_c() as usize];
                         let upval = state.upvalue_get(&cl, b);
                         if let (LuaValue::Table(tbl), LuaValue::Str(ks)) = (upval, key) {
-                            let v = tbl.get_short_str(&ks);
-                            if !matches!(v, LuaValue::Nil) {
-                                state.stack[ra.0 as usize].val = v;
-                            } else if let Some(mt) = tbl.metatable() {
-                                let idx_name = state.global().tmname[TagMethod::Index as usize];
-                                if let Some((cur_tbl, _)) = fast_get_short_str_mt(
-                                    idx_name,
-                                    tbl,
-                                    mt,
-                                    &ks,
-                                    &mut state.stack[ra.0 as usize].val,
-                                ) {
-                                    finish_get_upval_slow(
-                                        state,
-                                        &cl,
-                                        b,
-                                        ci,
-                                        pc,
-                                        &mut trap,
-                                        LuaValue::Table(cur_tbl),
-                                        key,
-                                        ra,
-                                    )?;
+                            if !tbl.try_get_short_str_into(&ks, &mut state.stack[ra.0 as usize].val)
+                            {
+                                if let Some(mt) = tbl.metatable() {
+                                    let idx_name = state.tm_index_name();
+                                    if let Some((cur_tbl, _)) = fast_get_short_str_mt(
+                                        idx_name,
+                                        tbl,
+                                        mt,
+                                        &ks,
+                                        &mut state.stack[ra.0 as usize].val,
+                                    ) {
+                                        finish_get_upval_slow(
+                                            state,
+                                            &cl,
+                                            b,
+                                            ci,
+                                            pc,
+                                            &mut trap,
+                                            LuaValue::Table(cur_tbl),
+                                            key,
+                                            ra,
+                                        )?;
+                                    }
+                                } else {
+                                    state.stack[ra.0 as usize].val = LuaValue::Nil;
                                 }
-                            } else {
-                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
                         } else {
                             finish_get_upval_slow(
@@ -2270,21 +2311,22 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         let c = i.arg_c() as i64;
                         if let LuaValue::Table(tbl) = &state.stack[rb_idx.0 as usize].val {
                             let tbl = *tbl;
-                            let v = tbl.get_int(c);
-                            if !matches!(v, LuaValue::Nil) || !tbl.has_metatable() {
-                                state.stack[ra.0 as usize].val = v;
-                            } else {
-                                let rb_v = state.stack[rb_idx.0 as usize].val.load();
-                                finish_get_slow(
-                                    state,
-                                    ci,
-                                    pc,
-                                    &mut trap,
-                                    rb_v,
-                                    LuaValue::Int(c),
-                                    ra,
-                                    Some(rb_idx),
-                                )?;
+                            if !tbl.try_get_int_into(c, &mut state.stack[ra.0 as usize].val) {
+                                if !tbl.has_metatable() {
+                                    state.stack[ra.0 as usize].val = LuaValue::Nil;
+                                } else {
+                                    let rb_v = state.stack[rb_idx.0 as usize].val.load();
+                                    finish_get_slow(
+                                        state,
+                                        ci,
+                                        pc,
+                                        &mut trap,
+                                        rb_v,
+                                        LuaValue::Int(c),
+                                        ra,
+                                        Some(rb_idx),
+                                    )?;
+                                }
                             }
                         } else {
                             let rb_v = state.stack[rb_idx.0 as usize].val.load();
@@ -2310,31 +2352,31 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         {
                             let tbl = *tbl;
                             let ks = *ks;
-                            let v = tbl.get_short_str(&ks);
-                            if !matches!(v, LuaValue::Nil) {
-                                state.stack[ra.0 as usize].val = v;
-                            } else if let Some(mt) = tbl.metatable() {
-                                let idx_name = state.global().tmname[TagMethod::Index as usize];
-                                if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
-                                    idx_name,
-                                    tbl,
-                                    mt,
-                                    &ks,
-                                    &mut state.stack[ra.0 as usize].val,
-                                ) {
-                                    finish_get_slow(
-                                        state,
-                                        ci,
-                                        pc,
-                                        &mut trap,
-                                        LuaValue::Table(cur_tbl),
-                                        key.load(),
-                                        ra,
-                                        if is_first { Some(rb_idx) } else { None },
-                                    )?;
+                            if !tbl.try_get_short_str_into(&ks, &mut state.stack[ra.0 as usize].val)
+                            {
+                                if let Some(mt) = tbl.metatable() {
+                                    let idx_name = state.tm_index_name();
+                                    if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
+                                        idx_name,
+                                        tbl,
+                                        mt,
+                                        &ks,
+                                        &mut state.stack[ra.0 as usize].val,
+                                    ) {
+                                        finish_get_slow(
+                                            state,
+                                            ci,
+                                            pc,
+                                            &mut trap,
+                                            LuaValue::Table(cur_tbl),
+                                            key.load(),
+                                            ra,
+                                            if is_first { Some(rb_idx) } else { None },
+                                        )?;
+                                    }
+                                } else {
+                                    state.stack[ra.0 as usize].val = LuaValue::Nil;
                                 }
-                            } else {
-                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
                         } else {
                             let rb_v = state.stack[rb_idx.0 as usize].val.load();
@@ -2650,31 +2692,31 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         };
                         state.stack[(ra + 1).0 as usize].val = rb_v;
                         if let (LuaValue::Table(tbl), LuaValue::Str(ks)) = (rb_v, key) {
-                            let v = tbl.get_short_str(&ks);
-                            if !matches!(v, LuaValue::Nil) {
-                                state.stack[ra.0 as usize].val = v;
-                            } else if let Some(mt) = tbl.metatable() {
-                                let idx_name = state.global().tmname[TagMethod::Index as usize];
-                                if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
-                                    idx_name,
-                                    tbl,
-                                    mt,
-                                    &ks,
-                                    &mut state.stack[ra.0 as usize].val,
-                                ) {
-                                    finish_get_slow(
-                                        state,
-                                        ci,
-                                        pc,
-                                        &mut trap,
-                                        LuaValue::Table(cur_tbl),
-                                        key,
-                                        ra,
-                                        if is_first { Some(rb_idx) } else { None },
-                                    )?;
+                            if !tbl.try_get_short_str_into(&ks, &mut state.stack[ra.0 as usize].val)
+                            {
+                                if let Some(mt) = tbl.metatable() {
+                                    let idx_name = state.tm_index_name();
+                                    if let Some((cur_tbl, is_first)) = fast_get_short_str_mt(
+                                        idx_name,
+                                        tbl,
+                                        mt,
+                                        &ks,
+                                        &mut state.stack[ra.0 as usize].val,
+                                    ) {
+                                        finish_get_slow(
+                                            state,
+                                            ci,
+                                            pc,
+                                            &mut trap,
+                                            LuaValue::Table(cur_tbl),
+                                            key,
+                                            ra,
+                                            if is_first { Some(rb_idx) } else { None },
+                                        )?;
+                                    }
+                                } else {
+                                    state.stack[ra.0 as usize].val = LuaValue::Nil;
                                 }
-                            } else {
-                                state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
                         } else if let (LuaValue::Str(_), LuaValue::Str(ks)) = (rb_v, key) {
                             let (idx_name, str_mt) = {
@@ -3751,20 +3793,23 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 .try_into()
                                 .expect("FORLOOP register window");
                             if let LuaValue::Int(step) = window[2].val {
-                                let count = match window[1].val {
-                                    LuaValue::Int(c) => c as u64,
-                                    _ => 0,
-                                };
-                                if count > 0 {
-                                    let idx = match window[0].val {
-                                        LuaValue::Int(x) => x,
-                                        _ => 0,
-                                    };
-                                    window[1].val = LuaValue::Int((count - 1) as i64);
-                                    let new_idx = intop_add(idx, step);
-                                    window[0].val = LuaValue::Int(new_idx);
-                                    window[3].val = LuaValue::Int(new_idx);
-                                    pc = pc.wrapping_sub(i.arg_bx() as usize);
+                                if let LuaValue::Int(ref mut count_ref) = window[1].val {
+                                    let count = *count_ref as u64;
+                                    if count > 0 {
+                                        *count_ref = (count - 1) as i64;
+                                        let new_idx = if let LuaValue::Int(ref mut idx_ref) =
+                                            window[0].val
+                                        {
+                                            let next = intop_add(*idx_ref, step);
+                                            *idx_ref = next;
+                                            next
+                                        } else {
+                                            window[0].val = LuaValue::Int(step);
+                                            step
+                                        };
+                                        window[3].val = LuaValue::Int(new_idx);
+                                        pc = pc.wrapping_sub(i.arg_bx() as usize);
+                                    }
                                 }
                             } else if float_for_loop(state, ra) {
                                 pc = pc.wrapping_sub(i.arg_bx() as usize);
@@ -3810,33 +3855,16 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         debug_assert!(tfc_i.opcode() == OpCode::TForCall);
                         // inline l_tforcall:
                         let tfc_ra = base + tfc_i.arg_a();
-                        if tfor_55 {
-                            let src = tfc_ra.0 as usize;
-                            let func = state.stack[src].val.load();
-                            let state_val = state.stack[src + 1].val.load();
-                            let control = state.stack[src + 3].val.load();
-                            state.stack[src + 3].val = func;
-                            state.stack[src + 4].val = state_val;
-                            state.stack[src + 5].val = control;
-                            state.set_top(tfc_ra + 6);
-                            state.set_ci_savedpc(ci, pc as u32);
-                            if !state.call_known_c_at(tfc_ra + 3, tfc_i.arg_c() as i32)? {
-                                state.call_at(tfc_ra + 3, tfc_i.arg_c() as i32)?;
-                            }
-                        } else {
-                            let src = tfc_ra.0 as usize;
-                            let dst = src + 4;
-                            for k in 0..3usize {
-                                state.stack[dst + k].val = state.stack[src + k].val.load();
-                            }
-                            state.set_top(tfc_ra + 4 + 3);
-                            state.set_ci_savedpc(ci, pc as u32);
-                            if !state.call_known_c_at(tfc_ra + 4, tfc_i.arg_c() as i32)? {
-                                state.call_at(tfc_ra + 4, tfc_i.arg_c() as i32)?;
-                            }
-                        }
-                        trap = state.ci_trap(ci);
-                        base = state.ci_base(ci); // updatestack
+                        tforcall_slow(
+                            state,
+                            ci,
+                            tfc_ra,
+                            tfc_i.arg_c() as i32,
+                            pc as u32,
+                            tfor_55,
+                            &mut trap,
+                            &mut base,
+                        )?;
                         let tfl_i = code[pc];
                         pc += 1;
                         debug_assert!(tfl_i.opcode() == OpCode::TForLoop);
@@ -3855,33 +3883,55 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     // ── OP_TFORCALL ────────────────────────────────────────────
                     raw_op::TFORCALL => {
                         let ra = base + i.arg_a();
-                        if tfor_55 {
-                            let src = ra.0 as usize;
-                            let func = state.stack[src].val.load();
-                            let state_val = state.stack[src + 1].val.load();
-                            let control = state.stack[src + 3].val.load();
-                            state.stack[src + 3].val = func;
-                            state.stack[src + 4].val = state_val;
-                            state.stack[src + 5].val = control;
-                            state.set_top(ra + 6);
-                            state.set_ci_savedpc(ci, pc as u32);
-                            if !state.call_known_c_at(ra + 3, i.arg_c() as i32)? {
-                                state.call_at(ra + 3, i.arg_c() as i32)?;
-                            }
-                        } else {
-                            let src = ra.0 as usize;
-                            let dst = src + 4;
-                            for k in 0..3usize {
-                                state.stack[dst + k].val = state.stack[src + k].val.load();
-                            }
-                            state.set_top(ra + 4 + 3);
-                            state.set_ci_savedpc(ci, pc as u32);
-                            if !state.call_known_c_at(ra + 4, i.arg_c() as i32)? {
-                                state.call_at(ra + 4, i.arg_c() as i32)?;
+                        let src = ra.0 as usize;
+                        if state.hookmask == 0 {
+                            if let LuaValue::Function(lua_types::closure::LuaClosure::LightC(f)) =
+                                &state.stack[src].val
+                            {
+                                let f = *f;
+                                let is_ipairs = f == state.cached_ipairs_aux_id;
+                                let is_ipairs_raw = f == state.cached_ipairs_aux_raw_id;
+                                if is_ipairs || is_ipairs_raw {
+                                    let ctrl_slot = if tfor_55 { src + 3 } else { src + 2 };
+                                    if let (LuaValue::Table(tbl), LuaValue::Int(ctrl)) =
+                                        (&state.stack[src + 1].val, &state.stack[ctrl_slot].val)
+                                    {
+                                        if is_ipairs_raw || !tbl.has_metatable() {
+                                            let next_i = (*ctrl as u64).wrapping_add(1u64) as i64;
+                                            let val = tbl.get_int(next_i);
+                                            let tfl_i = code[pc];
+                                            pc += 1;
+                                            debug_assert!(tfl_i.opcode() == OpCode::TForLoop);
+                                            debug_assert_eq!(tfl_i.arg_a(), i.arg_a());
+                                            let dst = if tfor_55 { src + 3 } else { src + 4 };
+                                            let c = i.arg_c() as usize;
+                                            if !matches!(val, LuaValue::Nil) {
+                                                let next_val = LuaValue::Int(next_i);
+                                                if !tfor_55 {
+                                                    state.stack[src + 2].val = next_val;
+                                                }
+                                                if c >= 1 {
+                                                    state.stack[dst].val = next_val;
+                                                }
+                                                if c >= 2 {
+                                                    state.stack[dst + 1].val = val;
+                                                }
+                                                for k in 2..c {
+                                                    state.stack[dst + k].val = LuaValue::Nil;
+                                                }
+                                                pc = pc.wrapping_sub(tfl_i.arg_bx() as usize);
+                                            } else {
+                                                for k in 0..c {
+                                                    state.stack[dst + k].val = LuaValue::Nil;
+                                                }
+                                            }
+                                            continue 'dispatch;
+                                        }
+                                    }
+                                }
                             }
                         }
-                        trap = state.ci_trap(ci);
-                        base = state.ci_base(ci); // updatestack
+                        tforcall_slow(state, ci, ra, i.arg_c() as i32, pc as u32, tfor_55, &mut trap, &mut base)?;
                         let tfl_i = code[pc];
                         pc += 1;
                         debug_assert!(tfl_i.opcode() == OpCode::TForLoop);
@@ -4278,9 +4328,7 @@ fn fast_get_short_str_mt(
         let tm = mt.get_short_str(&idx_name);
         match tm {
             LuaValue::Table(idx_tbl) => {
-                let v = idx_tbl.get_short_str(ks);
-                if !matches!(v, LuaValue::Nil) {
-                    *out = v;
+                if idx_tbl.try_get_short_str_into(ks, out) {
                     return None;
                 }
                 match idx_tbl.metatable() {

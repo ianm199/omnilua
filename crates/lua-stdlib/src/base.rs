@@ -1239,10 +1239,28 @@ pub(crate) fn ipairs_fn(state: &mut LuaState) -> Result<usize, LuaError> {
     );
     if legacy {
         state.check_arg_type(1, LuaType::Table)?;
-        state.push_c_function(ipairs_aux_raw)?;
+        let cached = state.global().ipairs_aux_raw_id;
+        let id = match cached {
+            Some(id) => id,
+            None => {
+                let id = state.register_c_function(ipairs_aux_raw, true);
+                state.global_mut().ipairs_aux_raw_id = Some(id);
+                id
+            }
+        };
+        state.push(LuaValue::Function(lua_types::LuaClosure::LightC(id)));
     } else {
         state.check_arg_any(1)?;
-        state.push_c_function(ipairs_aux)?;
+        let cached = state.global().ipairs_aux_id;
+        let id = match cached {
+            Some(id) => id,
+            None => {
+                let id = state.register_c_function(ipairs_aux, true);
+                state.global_mut().ipairs_aux_id = Some(id);
+                id
+            }
+        };
+        state.push(LuaValue::Function(lua_types::LuaClosure::LightC(id)));
     }
     state.push_copy(1)?;
     state.push(LuaValue::Int(0));
@@ -1626,6 +1644,9 @@ pub(crate) const BASE_FUNCS: &[(&[u8], LuaLibFn)] = &[
 /// then set `_G` (a self-reference) and `_VERSION`.
 ///
 pub fn open(state: &mut LuaState) -> Result<usize, LuaError> {
+    let ipairs_id = state.register_c_function(ipairs_aux, true);
+    let ipairs_raw_id = state.register_c_function(ipairs_aux_raw, true);
+    state.set_ipairs_aux_ids(ipairs_id, ipairs_raw_id);
     state.push_globals()?;
     state.set_funcs(BASE_FUNCS, 0)?;
     state.push_copy(-1)?;

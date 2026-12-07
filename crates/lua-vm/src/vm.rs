@@ -2147,6 +2147,7 @@ fn exec_return(
     Ok(())
 }
 
+#[cold]
 #[inline(never)]
 fn exec_forprep(
     state: &mut LuaState,
@@ -2539,15 +2540,12 @@ fn set_tabup_miss(
             }
         } else if let LuaValue::Str(s) = key {
             if s.is_short() {
-                match tbl.try_update_nonnil_short_str(&s, rc_v) {
-                    Ok(()) => {
-                        if rc_v.is_collectable() {
-                            state.gc_table_barrier_back(&tbl, &rc_v);
-                        }
+                if tbl.try_update_nonnil_short_str(&s, &rc_v) {
+                    if rc_v.is_collectable() {
+                        state.gc_table_barrier_back(&tbl, &rc_v);
                     }
-                    Err(rc_v) => {
-                        finish_set_upval_slow(state, cl, a, ci, pc, upval, key, rc_v)?;
-                    }
+                } else {
+                    finish_set_upval_slow(state, cl, a, ci, pc, upval, key, rc_v)?;
                 }
             } else {
                 set_upval_mt_generic_slow(state, cl, a, ci, pc, tbl, key, rc_v)?;
@@ -3161,36 +3159,37 @@ fn execute_inner<const HOOKED: bool>(
                     // ── OP_SETTABUP ──────────────────────────────────────────
                     raw_op::SETTABUP => {
                         let a = i.arg_a() as usize;
-                        let key = *k_read(k_ptr, i.arg_b() as usize);
-                        let rc_v = if i.test_k() {
-                            *k_read(k_ptr, i.arg_c() as usize)
+                        let key = k_read(k_ptr, i.arg_b() as usize);
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
                         let uv = cl.upval(a);
-                        let miss_val = if uv.try_open_payload().is_none() {
+                        let hit = if uv.try_open_payload().is_none() {
                             if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
-                                (uv.already_closed_value(), key)
+                                (uv.already_closed_value(), *key)
                             {
-                                match tbl.try_update_nonnil_short_str(&s, rc_v) {
-                                    Ok(()) => {
-                                        if rc_v.is_collectable() {
-                                            state.gc_table_barrier_back(&tbl, &rc_v);
-                                            refresh_base_ptr!();
-                                        }
-                                        None
+                                if tbl.try_update_nonnil_short_str(&s, rc_ref) {
+                                    if rc_ref.is_collectable() {
+                                        let rc_v = rc_ref.load();
+                                        state.gc_table_barrier_back(&tbl, &rc_v);
+                                        refresh_base_ptr!();
                                     }
-                                    Err(v) => Some(v),
+                                    true
+                                } else {
+                                    false
                                 }
                             } else {
-                                Some(rc_v)
+                                false
                             }
                         } else {
-                            Some(rc_v)
+                            false
                         };
-                        if let Some(rc_v) = miss_val {
+                        if !hit {
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
-                            set_tabup_miss(state, &cl, a, ci, pc_idx, key, rc_v)?;
+                            set_tabup_miss(state, &cl, a, ci, pc_idx, key.load(), rc_v)?;
                             reload_base!();
                         }
                     }
@@ -3198,63 +3197,45 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::SETTABLE => {
                         let a = i.arg_a();
                         let b = i.arg_b();
-                        let rc_v = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
+                        let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
                             match *reg_ref(base_ptr, b) {
-                                LuaValue::Int(n) => match tbl.try_update_nonnil_int(n, rc_v) {
-                                    Ok(()) => {
-                                        if rc_v.is_collectable() {
+                                LuaValue::Int(n) => {
+                                    if tbl.try_update_nonnil_int(n, rc_ref) {
+                                        if rc_ref.is_collectable() {
+                                            let rc_v = rc_ref.load();
                                             state.gc_table_barrier_back(&tbl, &rc_v);
                                             refresh_base_ptr!();
                                         }
+                                        true
+                                    } else {
+                                        false
                                     }
-                                    Err(rc_v) => {
-                                        let pc_idx = pc_to_idx(pc, code_base!());
-                                        set_table_miss(
-                                            state,
-                                            ci,
-                                            pc_idx,
-                                            base + a,
-                                            LuaValue::Int(n),
-                                            rc_v,
-                                        )?;
-                                        reload_base!();
-                                    }
-                                },
+                                }
                                 LuaValue::Str(s) => {
-                                    match tbl.try_update_nonnil_short_str(&s, rc_v) {
-                                        Ok(()) => {
-                                            if rc_v.is_collectable() {
-                                                state.gc_table_barrier_back(&tbl, &rc_v);
-                                                refresh_base_ptr!();
-                                            }
+                                    if tbl.try_update_nonnil_short_str(&s, rc_ref) {
+                                        if rc_ref.is_collectable() {
+                                            let rc_v = rc_ref.load();
+                                            state.gc_table_barrier_back(&tbl, &rc_v);
+                                            refresh_base_ptr!();
                                         }
-                                        Err(rc_v) => {
-                                            let pc_idx = pc_to_idx(pc, code_base!());
-                                            set_table_miss(
-                                                state,
-                                                ci,
-                                                pc_idx,
-                                                base + a,
-                                                LuaValue::Str(s),
-                                                rc_v,
-                                            )?;
-                                            reload_base!();
-                                        }
+                                        true
+                                    } else {
+                                        false
                                     }
                                 }
-                                rb_v => {
-                                    let pc_idx = pc_to_idx(pc, code_base!());
-                                    set_table_miss(state, ci, pc_idx, base + a, rb_v, rc_v)?;
-                                    reload_base!();
-                                }
+                                _ => false,
                             }
                         } else {
+                            false
+                        };
+                        if !hit {
                             let rb_v = reg_ref(base_ptr, b).load();
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             set_table_miss(state, ci, pc_idx, base + a, rb_v, rc_v)?;
                             reload_base!();
@@ -3264,26 +3245,27 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::SETI => {
                         let a = i.arg_a();
                         let c = i.arg_b() as i64;
-                        let rc_v = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        let miss_val = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
-                            match tbl.try_update_nonnil_int(c, rc_v) {
-                                Ok(()) => {
-                                    if rc_v.is_collectable() {
-                                        state.gc_table_barrier_back(&tbl, &rc_v);
-                                        refresh_base_ptr!();
-                                    }
-                                    None
+                        let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
+                            if tbl.try_update_nonnil_int(c, rc_ref) {
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
                                 }
-                                Err(v) => Some(v),
+                                true
+                            } else {
+                                false
                             }
                         } else {
-                            Some(rc_v)
+                            false
                         };
-                        if let Some(rc_v) = miss_val {
+                        if !hit {
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             set_int_miss(state, ci, pc_idx, base + a, c, rc_v)?;
                             reload_base!();
@@ -3293,30 +3275,31 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::SETFIELD => {
                         let a = i.arg_a();
                         let key = k_read(k_ptr, i.arg_b() as usize);
-                        let rc_v = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        let miss_val = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
                             (*reg_ref(base_ptr, a), *key)
                         {
-                            match tbl.try_set_short_str_fast(&s, rc_v, || {
+                            if tbl.try_set_short_str_fast(&s, rc_ref, || {
                                 tbl.0.color() != lua_gc::Color::Black && !tbl.0.age().is_old()
                             }) {
-                                Ok(()) => {
-                                    if rc_v.is_collectable() {
-                                        state.gc_table_barrier_back(&tbl, &rc_v);
-                                        refresh_base_ptr!();
-                                    }
-                                    None
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
                                 }
-                                Err(v) => Some(v),
+                                true
+                            } else {
+                                false
                             }
                         } else {
-                            Some(rc_v)
+                            false
                         };
-                        if let Some(rc_v) = miss_val {
+                        if !hit {
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             set_field_miss(state, ci, pc_idx, base + a, key.load(), rc_v)?;
                             reload_base!();
@@ -4568,6 +4551,43 @@ fn execute_inner<const HOOKED: bool>(
                     }
                     // ── OP_FORPREP ─────────────────────────────────────────────
                     raw_op::FORPREP => {
+                        if !HOOKED && (state.vm_flags & VM_FLAG_LEGACY_FOR) == 0 {
+                            let window = reg_window4(base_ptr, i.arg_a());
+                            if let (LuaValue::Int(init), LuaValue::Int(limit), LuaValue::Int(step)) =
+                                (window[0].val, window[1].val, window[2].val)
+                            {
+                                if step == 1 {
+                                    if limit < init {
+                                        pc = pc.wrapping_add(i.arg_bx() as usize + 1);
+                                    } else {
+                                        window[3].val = LuaValue::Int(init);
+                                        window[1].val = LuaValue::Int(
+                                            (limit as u64).wrapping_sub(init as u64) as i64,
+                                        );
+                                    }
+                                    continue 'dispatch;
+                                } else if step != 0 {
+                                    let skip = if step > 0 {
+                                        limit < init
+                                    } else {
+                                        init < limit
+                                    };
+                                    if skip {
+                                        pc = pc.wrapping_add(i.arg_bx() as usize + 1);
+                                    } else {
+                                        window[3].val = LuaValue::Int(init);
+                                        let count: u64 = if step > 0 {
+                                            (limit as u64).wrapping_sub(init as u64) / (step as u64)
+                                        } else {
+                                            (init as u64).wrapping_sub(limit as u64)
+                                                / (((-(step + 1)) as u64).wrapping_add(1))
+                                        };
+                                        window[1].val = LuaValue::Int(count as i64);
+                                    }
+                                    continue 'dispatch;
+                                }
+                            }
+                        }
                         let code_ptr = code_base!();
                         let mut pc_idx = pc_to_idx(pc, code_ptr);
                         exec_forprep(state, ci, base, i, &mut pc_idx)?;
@@ -4751,30 +4771,31 @@ fn execute_inner<const HOOKED: bool>(
                     crate::verify::QOP_SETFIELD_FORLOOP if !HOOKED => {
                         let a = i.arg_a();
                         let key = k_read(k_ptr, i.arg_b() as usize);
-                        let rc_v = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        let miss_val = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
                             (*reg_ref(base_ptr, a), *key)
                         {
-                            match tbl.try_set_short_str_fast(&s, rc_v, || {
+                            if tbl.try_set_short_str_fast(&s, rc_ref, || {
                                 tbl.0.color() != lua_gc::Color::Black && !tbl.0.age().is_old()
                             }) {
-                                Ok(()) => {
-                                    if rc_v.is_collectable() {
-                                        state.gc_table_barrier_back(&tbl, &rc_v);
-                                        refresh_base_ptr!();
-                                    }
-                                    None
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
                                 }
-                                Err(v) => Some(v),
+                                true
+                            } else {
+                                false
                             }
                         } else {
-                            Some(rc_v)
+                            false
                         };
-                        if let Some(rc_v) = miss_val {
+                        if !hit {
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             set_field_miss(state, ci, pc_idx, base + a, key.load(), rc_v)?;
                             reload_base!();
@@ -4787,26 +4808,27 @@ fn execute_inner<const HOOKED: bool>(
                     crate::verify::QOP_SETI_FORLOOP if !HOOKED => {
                         let a = i.arg_a();
                         let c = i.arg_b() as i64;
-                        let rc_v = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        let miss_val = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
-                            match tbl.try_update_nonnil_int(c, rc_v) {
-                                Ok(()) => {
-                                    if rc_v.is_collectable() {
-                                        state.gc_table_barrier_back(&tbl, &rc_v);
-                                        refresh_base_ptr!();
-                                    }
-                                    None
+                        let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
+                            if tbl.try_update_nonnil_int(c, rc_ref) {
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
                                 }
-                                Err(v) => Some(v),
+                                true
+                            } else {
+                                false
                             }
                         } else {
-                            Some(rc_v)
+                            false
                         };
-                        if let Some(rc_v) = miss_val {
+                        if !hit {
+                            let rc_v = rc_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             set_int_miss(state, ci, pc_idx, base + a, c, rc_v)?;
                             reload_base!();
@@ -5308,6 +5330,7 @@ fn execute_inner<const HOOKED: bool>(
 
 // ─── Local opcode dispatch helpers ───────────────────────────────────────────
 
+#[cold]
 #[inline(never)]
 fn get_table_non_int(tbl_v: &LuaValue, key_v: &LuaValue, dst: &mut LuaValue) -> bool {
     if let LuaValue::Table(tbl) = *tbl_v {
@@ -5337,10 +5360,18 @@ fn tailcall_lua_fast(
     b: i32,
     mode_bit: u8,
 ) -> Option<GcRef<lua_types::closure::LuaLClosure>> {
-    if b == 0 || state.gc_check_needed {
+    if state.gc_check_needed {
         return None;
     }
     let src_start = (base + a).0 as usize;
+    let b = if b != 0 {
+        b
+    } else {
+        state.top.0 as i32 - src_start as i32
+    };
+    if b <= 0 {
+        return None;
+    }
     let LuaValue::Function(lua_types::closure::LuaClosure::Lua(callee_cl)) =
         state.stack[src_start].val
     else {
@@ -5348,6 +5379,7 @@ fn tailcall_lua_fast(
     };
     let fsize = callee_cl.proto.maxstacksize as usize;
     let narg = b - 1;
+    let new_ci_top = base + (fsize as i32);
     if callee_cl.proto.is_vararg
         || !callee_cl.proto.is_verified_for(mode_bit)
         || narg < callee_cl.proto.numparams as i32
@@ -5355,16 +5387,26 @@ fn tailcall_lua_fast(
     {
         return None;
     }
+    let old_ci_top = state.call_info[ci.as_usize()].top;
     let dst_start = (base.0 - 1) as usize;
     for k in 0..(b as usize) {
         let v = state.stack[src_start + k].val.load();
         state.stack[dst_start + k].val = v;
     }
-    state.set_top_idx(base + narg);
+    let live_top = base + narg;
+    state.set_top_idx(live_top);
+    if new_ci_top.0 > old_ci_top.0 {
+        state.clear_stack_range(live_top, new_ci_top);
+    }
     let frame = &mut state.call_info[ci.as_usize()];
-    frame.top = base + (fsize as i32);
+    frame.top = new_ci_top;
     frame.set_saved_pc(0);
-    state.note_lua_tailcall(ci);
+    if (frame.callstatus & crate::state::CIST_TAIL) == 0 {
+        frame.callstatus |= crate::state::CIST_TAIL;
+    }
+    if (state.vm_flags & VM_FLAG_LEGACY_FOR) != 0 {
+        state.note_lua_tailcall(ci);
+    }
     Some(callee_cl)
 }
 
@@ -5615,7 +5657,7 @@ fn fast_get_short_str_mt(
         let idx_tbl_opt = if mt.is_index_self() {
             Some(mt)
         } else {
-            match mt.get_short_str(&idx_name) {
+            match mt.get_index_field(&idx_name) {
                 LuaValue::Table(idx_tbl) => {
                     if GcRef::ptr_eq(&idx_tbl, &mt) {
                         mt.set_index_self();

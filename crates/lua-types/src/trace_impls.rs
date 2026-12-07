@@ -132,7 +132,9 @@ impl Trace for LuaTable {
         let trace_keys = (mode & WEAK_KEYS) == 0;
         let trace_values = (mode & WEAK_VALUES) == 0 && trace_keys;
         if trace_keys && trace_values {
-            self.trace_entries_with_clearkey(|v| v.trace(m));
+            if let Some(mt) = self.trace_entries_with_clearkey(m) {
+                mt.trace(m);
+            }
         } else {
             self.for_each_entry(|k, v| {
                 if trace_keys {
@@ -142,9 +144,9 @@ impl Trace for LuaTable {
                     v.trace(m);
                 }
             });
-        }
-        if let Some(mt) = self.metatable() {
-            mt.trace(m);
+            if let Some(mt) = self.metatable() {
+                mt.trace(m);
+            }
         }
     }
 }

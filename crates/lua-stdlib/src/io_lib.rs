@@ -175,20 +175,36 @@ struct StdStreamHandle {
     input_hook: Option<InputHook>,
     output_hook: Option<OutputHook>,
     unread: Option<u8>,
+    read_buf: Vec<u8>,
+    read_pos: usize,
+    read_len: usize,
 }
+
+const STD_READ_BUF_SIZE: usize = 8192;
 
 impl LuaFileHandle for StdStreamHandle {
     fn read_byte(&mut self) -> i32 {
         if let Some(byte) = self.unread.take() {
             return byte as i32;
         }
+        if self.read_pos < self.read_len {
+            let b = self.read_buf[self.read_pos];
+            self.read_pos += 1;
+            return b as i32;
+        }
         match self.kind {
             StdFileKind::Stdin => {
+                if self.read_buf.is_empty() {
+                    self.read_buf = vec![0u8; STD_READ_BUF_SIZE];
+                }
                 if let Some(read_fn) = self.input_hook {
-                    let mut buf = [0u8; 1];
-                    return match read_fn(&mut buf) {
-                        Ok(1) => buf[0] as i32,
-                        _ => EOF_SENTINEL,
+                    return match read_fn(&mut self.read_buf) {
+                        Ok(0) | Err(_) => EOF_SENTINEL,
+                        Ok(n) => {
+                            self.read_len = n;
+                            self.read_pos = 1;
+                            self.read_buf[0] as i32
+                        }
                     };
                 }
 
@@ -200,10 +216,13 @@ impl LuaFileHandle for StdStreamHandle {
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 {
                     use std::io::Read;
-                    let mut buf = [0u8; 1];
-                    match std::io::stdin().read(&mut buf) {
-                        Ok(1) => buf[0] as i32,
-                        _ => EOF_SENTINEL,
+                    match std::io::stdin().read(&mut self.read_buf) {
+                        Ok(0) | Err(_) => EOF_SENTINEL,
+                        Ok(n) => {
+                            self.read_len = n;
+                            self.read_pos = 1;
+                            self.read_buf[0] as i32
+                        }
                     }
                 }
             }
@@ -212,7 +231,12 @@ impl LuaFileHandle for StdStreamHandle {
     }
     fn unread_byte(&mut self, byte: i32) {
         if (0..=u8::MAX as i32).contains(&byte) {
-            self.unread = Some(byte as u8);
+            if self.unread.is_none() && self.read_pos > 0 {
+                self.read_pos -= 1;
+                self.read_buf[self.read_pos] = byte as u8;
+            } else {
+                self.unread = Some(byte as u8);
+            }
         }
     }
     fn write_bytes(&mut self, data: &[u8]) -> io::Result<usize> {
@@ -296,6 +320,9 @@ impl StdStreamHandle {
             input_hook,
             output_hook,
             unread: None,
+            read_buf: Vec::new(),
+            read_pos: 0,
+            read_len: 0,
         }
     }
 }
@@ -1543,8 +1570,12 @@ fn g_read(
 /// backing `Rc<RefCell<LStream>>`. Errors if the slot holds a closed handle
 /// or a value that is not a registered file userdata.
 ///
-fn get_io_file_rc(state: &mut LuaState, key: &[u8]) -> Result<Rc<RefCell<LStream>>, LuaError> {
+fn get_io_file_val_and_rc(
+    state: &mut LuaState,
+    key: &[u8],
+) -> Result<(LuaValue, Rc<RefCell<LStream>>), LuaError> {
     state.registry_get(key)?;
+    let val = state.value_at(-1);
     let ud_id = state
         .test_arg_userdata(-1, LUA_FILE_HANDLE)
         .map(|ud| ud.identity());
@@ -1568,7 +1599,11 @@ fn get_io_file_rc(state: &mut LuaState, key: &[u8]) -> Result<Rc<RefCell<LStream
             label.escape_ascii()
         )));
     }
-    Ok(rc)
+    Ok((val, rc))
+}
+
+fn get_io_file_rc(state: &mut LuaState, key: &[u8]) -> Result<Rc<RefCell<LStream>>, LuaError> {
+    Ok(get_io_file_val_and_rc(state, key)?.1)
 }
 
 /// `io.read(...)`. C: `io_read`.
@@ -1687,17 +1722,110 @@ fn g_write(
     }
 }
 
+fn write_all_bytes(
+    fh: &mut dyn LuaFileHandle,
+    data: &[u8],
+    total: &mut usize,
+) -> Option<io::Error> {
+    let mut done: usize = 0;
+    while done < data.len() {
+        match fh.write_bytes(&data[done..]) {
+            Ok(0) => return Some(io::Error::new(io::ErrorKind::WriteZero, "write error")),
+            Ok(n) => {
+                done += n;
+                *total += n;
+            }
+            Err(e) => return Some(e),
+        }
+    }
+    None
+}
+
+fn finish_write_err(
+    state: &mut LuaState,
+    err: io::Error,
+    total: usize,
+) -> Result<usize, LuaError> {
+    let mut nres = file_result(state, false, None, err)?;
+    if matches!(state.global().lua_version, lua_types::LuaVersion::V55) {
+        state.push(LuaValue::Int(total as i64));
+        nres += 1;
+    }
+    Ok(nres)
+}
+
+/// Fast path for `io.write`/`file:write` when every argument from `first_arg`
+/// onward is already a `LuaValue::Str`. Coalesces small multi-arg writes into
+/// a stack buffer to avoid per-argument heap allocations and output locks.
+fn try_g_write_strings(
+    state: &mut LuaState,
+    p_rc: &Rc<RefCell<LStream>>,
+    first_arg: usize,
+) -> Option<Result<Option<usize>, LuaError>> {
+    let base = state.ci_base(state.ci).0 as usize;
+    let top = state.top.0 as usize;
+    let start = base + first_arg - 1;
+    if start > top {
+        return Some(Ok(None));
+    }
+    let slice = &state.stack[start..top];
+    let mut total_len: usize = 0;
+    for slot in slice {
+        match slot.val {
+            LuaValue::Str(s) => total_len = total_len.saturating_add(s.len()),
+            _ => return None,
+        }
+    }
+    let mut total: usize = 0;
+    let write_err: Option<io::Error> = {
+        let mut p = p_rc.borrow_mut();
+        let fh = p.file.as_mut().expect("open stream has no file handle");
+        if total_len <= 256 {
+            let mut stack_buf = [0u8; 256];
+            let mut pos = 0usize;
+            for slot in slice {
+                if let LuaValue::Str(s) = slot.val {
+                    let b = s.as_bytes();
+                    stack_buf[pos..pos + b.len()].copy_from_slice(b);
+                    pos += b.len();
+                }
+            }
+            write_all_bytes(fh.as_mut(), &stack_buf[..pos], &mut total)
+        } else {
+            let mut err = None;
+            for slot in slice {
+                if let LuaValue::Str(s) = slot.val {
+                    if let Some(e) = write_all_bytes(fh.as_mut(), s.as_bytes(), &mut total) {
+                        err = Some(e);
+                        break;
+                    }
+                }
+            }
+            err
+        }
+    };
+    match write_err {
+        None => Some(Ok(None)),
+        Some(e) => Some(finish_write_err(state, e, total).map(Some)),
+    }
+}
+
 /// `io.write(...)`. C: `io_write` → `g_write(L, getiofile(IO_OUTPUT), 1)`.
 ///
 /// Writes all arguments to the current default output file (`IO_OUTPUT`). A
 /// write failure returns the `luaL_fileresult` tuple (like the reference), not
 /// a raised error.
 pub fn io_write(state: &mut LuaState) -> Result<usize, LuaError> {
-    let chunks = collect_write_chunks(state, 1)?;
-    let p_rc = get_io_file_rc(state, IO_OUTPUT_KEY)?;
-    match g_write(state, &p_rc, &chunks)? {
+    let (file_val, p_rc) = get_io_file_val_and_rc(state, IO_OUTPUT_KEY)?;
+    let res = if let Some(fast) = try_g_write_strings(state, &p_rc, 1) {
+        fast?
+    } else {
+        let chunks = collect_write_chunks(state, 1)?;
+        g_write(state, &p_rc, &chunks)?
+    };
+    match res {
         None => {
-            state.registry_get(IO_OUTPUT_KEY)?;
+            state.push(file_val);
             Ok(1)
         }
         Some(nres) => Ok(nres),
@@ -1707,8 +1835,13 @@ pub fn io_write(state: &mut LuaState) -> Result<usize, LuaError> {
 /// `file:write(...)`. C: `f_write` → `g_write(L, tofile(L), 2)`.
 pub fn f_write(state: &mut LuaState) -> Result<usize, LuaError> {
     let p_rc = tofile(state)?;
-    let chunks = collect_write_chunks(state, 2)?;
-    match g_write(state, &p_rc, &chunks)? {
+    let res = if let Some(fast) = try_g_write_strings(state, &p_rc, 2) {
+        fast?
+    } else {
+        let chunks = collect_write_chunks(state, 2)?;
+        g_write(state, &p_rc, &chunks)?
+    };
+    match res {
         None => {
             state.push_value_at(1)?;
             Ok(1)

@@ -1173,6 +1173,7 @@ pub struct AllGcCohortStats {
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum MarkerMode {
     Full,
+    FullFlag,
     Minor,
     MarkOnly,
 }
@@ -1190,7 +1191,7 @@ impl Marker {
     fn new_with_capacity(mode: MarkerMode, capacity: usize) -> Self {
         let visited_cap = match mode {
             MarkerMode::MarkOnly => capacity,
-            MarkerMode::Full | MarkerMode::Minor => 0,
+            MarkerMode::Full | MarkerMode::FullFlag | MarkerMode::Minor => 0,
         };
         Self {
             gray_queue: Vec::with_capacity(256),
@@ -1206,7 +1207,7 @@ impl Marker {
 
     fn should_trace_age(&self, age: GcAge) -> bool {
         match self.mode {
-            MarkerMode::Full | MarkerMode::MarkOnly => true,
+            MarkerMode::Full | MarkerMode::FullFlag | MarkerMode::MarkOnly => true,
             MarkerMode::Minor => !matches!(age, GcAge::Old),
         }
     }
@@ -1249,6 +1250,24 @@ impl Marker {
                     }
                     return;
                 }
+            }
+            MarkerMode::FullFlag => {
+                let f = header.flags.get();
+                if (f & HDR_CYCLE_MARKED) == 0 {
+                    header.flags.set(f | HDR_CYCLE_MARKED);
+                    if !header.collected() {
+                        self.cycle_marked.push(ptr);
+                    }
+                    let age = header.age.get();
+                    self.stats.marked += 1;
+                    if age.is_old() {
+                        self.stats.marked_old += 1;
+                    } else {
+                        self.stats.marked_young += 1;
+                    }
+                    self.gray_queue.push(ptr);
+                }
+                return;
             }
             MarkerMode::Minor => {
                 if header.collected() {
@@ -1327,6 +1346,7 @@ impl Marker {
                     header.flag(HDR_CYCLE_MARKED)
                 }
             }
+            MarkerMode::FullFlag => header.flag(HDR_CYCLE_MARKED),
             MarkerMode::Minor => {
                 if header.collected() && !header.age.get().is_old() {
                     !header.color.get().is_white()
@@ -1378,7 +1398,7 @@ impl Marker {
                 } else {
                     self.stats.traced_young += 1;
                 }
-                if !matches!(self.mode, MarkerMode::MarkOnly) {
+                if !matches!(self.mode, MarkerMode::MarkOnly | MarkerMode::FullFlag) {
                     bx.header.color.set(Color::Black);
                 }
                 bx.value.trace(self);
@@ -1535,6 +1555,12 @@ pub struct Heap {
     /// full cycle must reset headers to `dead_white` instead of relying on
     /// the two-white flip alone.
     colors_dirty: Cell<bool>,
+    /// True during a stop-the-world full cycle that marks via `HDR_CYCLE_MARKED`
+    /// so dirty colors do not require a pre-mark header walk.
+    flag_mark_cycle: Cell<bool>,
+    /// True when the active stop-the-world full sweep should promote survivors
+    /// directly to `Old` + `Black` in a single pass.
+    promote_on_sweep: Cell<bool>,
     /// Heap-owned allocation tokens keyed by box address. Weak handles store
     /// these tokens so address reuse after sweep cannot resurrect a stale weak
     /// target.
@@ -1718,6 +1744,8 @@ impl Heap {
             objects: Cell::new(0),
             current_white: Cell::new(Color::White0),
             colors_dirty: Cell::new(false),
+            flag_mark_cycle: Cell::new(false),
+            promote_on_sweep: Cell::new(false),
             allocation_tokens: RefCell::new(IdentityHashMap::default()),
             allocation_token_count: Cell::new(0),
             next_allocation_token: Cell::new(1),
@@ -2795,7 +2823,27 @@ impl Heap {
     pub fn full_collect_with_post_mark<F: FnMut(&mut Marker)>(
         &self,
         roots: &dyn Trace,
+        post_mark: F,
+    ) {
+        self.full_collect_stop_the_world(roots, post_mark, false);
+    }
+
+    /// Stop-the-world full collect that promotes every survivor directly to
+    /// `GcAge::Old` + `Color::Black` during the sweep pass, avoiding separate
+    /// pre-reset and post-promotion heap walks during generational major cycles.
+    pub fn full_collect_and_promote_with_post_mark<F: FnMut(&mut Marker)>(
+        &self,
+        roots: &dyn Trace,
+        post_mark: F,
+    ) {
+        self.full_collect_stop_the_world(roots, post_mark, true);
+    }
+
+    fn full_collect_stop_the_world<F: FnMut(&mut Marker)>(
+        &self,
+        roots: &dyn Trace,
         mut post_mark: F,
+        promote_survivors: bool,
     ) {
         if self.collection_inert() {
             return;
@@ -2804,6 +2852,12 @@ impl Heap {
             self.abort_cycle();
         }
         self.full_collections.set(self.full_collections.get() + 1);
+        let use_flag_mark = self.colors_dirty.get() || promote_survivors;
+        if use_flag_mark {
+            self.clear_generation_cursors();
+        }
+        self.flag_mark_cycle.set(use_flag_mark);
+        self.promote_on_sweep.set(promote_survivors);
         let unlimited = StepBudget {
             remaining_work: isize::MAX,
             max_credit: isize::MAX,
@@ -3046,14 +3100,19 @@ impl Heap {
 
     fn start_cycle(&self, roots: &dyn Trace) {
         self.flip_current_white();
-        if self.colors_dirty.get() {
-            let dead_white = self.other_white();
-            self.for_each_header(|header| {
-                header.color.set(dead_white);
-            });
-            self.colors_dirty.set(false);
-        }
-        let mut marker = self.marker_from_pool(MarkerMode::Full);
+        let mode = if self.flag_mark_cycle.get() {
+            MarkerMode::FullFlag
+        } else {
+            if self.colors_dirty.get() {
+                let dead_white = self.other_white();
+                self.for_each_header(|header| {
+                    header.color.set(dead_white);
+                });
+                self.colors_dirty.set(false);
+            }
+            MarkerMode::Full
+        };
+        let mut marker = self.marker_from_pool(mode);
         roots.trace(&mut marker);
         *self.marker.borrow_mut() = Some(marker);
         self.sweep_prev_next.set(None);
@@ -3080,7 +3139,9 @@ impl Heap {
                 } else {
                     marker.stats.traced_young += 1;
                 }
-                bx.header.color.set(Color::Black);
+                if !matches!(marker.mode, MarkerMode::FullFlag) {
+                    bx.header.color.set(Color::Black);
+                }
                 bx.value.trace(marker);
             }
             work += 1;
@@ -3117,6 +3178,8 @@ impl Heap {
         let mut visited_old = 0usize;
         let current_white = self.current_white();
         let dead_white = self.other_white();
+        let flag_mark = self.flag_mark_cycle.get();
+        let promote = self.promote_on_sweep.get();
         let mut prev_next_ptr = match self.sweep_prev_next.get() {
             Some(p) => p,
             None => return 0,
@@ -3139,8 +3202,12 @@ impl Heap {
             } else {
                 visited_young += 1;
             }
-            let color = header.color.get();
-            if color == dead_white {
+            let is_dead = if flag_mark {
+                (header.flags.get() & HDR_CYCLE_MARKED) == 0
+            } else {
+                header.color.get() == dead_white
+            };
+            if is_dead {
                 prev_cell.set(next);
                 let size = header.size();
                 freed_bytes += size;
@@ -3149,7 +3216,16 @@ impl Heap {
                 self.remove_allocation_token(ptr.as_ptr() as *const () as usize);
                 self.release_box(ptr);
             } else {
-                if matches!(color, Color::Black | Color::Gray) {
+                if flag_mark {
+                    header.flags.set(header.flags.get() & !HDR_CYCLE_MARKED);
+                }
+                if promote {
+                    header.age.set(GcAge::Old);
+                    header.color.set(Color::Black);
+                } else if flag_mark {
+                    header.age.set(GcAge::New);
+                    header.color.set(current_white);
+                } else if matches!(header.color.get(), Color::Black | Color::Gray) {
                     header.color.set(current_white);
                 }
                 prev_next_ptr = NonNull::from(&header.next);
@@ -3385,6 +3461,15 @@ impl Heap {
         self.last_mark_stats.set(stats);
         self.recycle_marker_cell();
         self.sweep_prev_next.set(None);
+        let promoted = self.promote_on_sweep.replace(false);
+        let flag_mark = self.flag_mark_cycle.replace(false);
+        if promoted {
+            self.colors_dirty.set(true);
+            self.set_all_cursors_to_head();
+        } else if flag_mark {
+            self.colors_dirty.set(false);
+            self.clear_generation_cursors();
+        }
         let next = self.bytes.get().saturating_mul(self.pause_multiplier.get()) / 100;
         self.threshold.set(next.max(GC_MIN_THRESHOLD));
         self.collections.set(self.collections.get() + 1);
@@ -3405,9 +3490,14 @@ impl Heap {
         if !self.state.get().is_pause() {
             self.recycle_marker_cell();
             self.sweep_prev_next.set(None);
+            self.promote_on_sweep.set(false);
+            let flag_mark = self.flag_mark_cycle.replace(false);
             let current_white = self.current_white();
             self.for_each_header(|header| {
                 header.color.set(current_white);
+                if flag_mark {
+                    header.flags.set(header.flags.get() & !HDR_CYCLE_MARKED);
+                }
             });
             self.colors_dirty.set(false);
             self.state.set(GcState::Pause);

@@ -1972,6 +1972,19 @@ pub struct GlobalState {
     /// (stack index + mutated value per cross-thread upvalue). Popped, filled,
     /// drained back to the parent stack, then parked empty.
     pub resume_flush_pool: Vec<Vec<(StackIdx, LuaValue)>>,
+
+    /// Declared after `heap` so its `Drop` runs after `Heap::drop` releases
+    /// tables into the thread-local slice pools, returning pooled buffers to
+    /// the allocator when a VM shuts down.
+    _table_pool_guard: TablePoolDropGuard,
+}
+
+struct TablePoolDropGuard;
+
+impl Drop for TablePoolDropGuard {
+    fn drop(&mut self) {
+        lua_types::table::clear_thread_local_pools();
+    }
 }
 
 /// `LUA_MASKCOUNT` (`1 << LUA_HOOKCOUNT`) — the count-hook event mask the
@@ -4466,6 +4479,7 @@ struct CollectRoots<'a> {
 #[derive(Clone, Copy)]
 enum HeapCollectMode {
     Full,
+    FullAndPromote,
     Step,
     Minor,
 }
@@ -4945,10 +4959,9 @@ impl<'a> GcHandle<'a> {
     }
 
     fn enter_generational_mode(&self) -> usize {
-        self.collect_via_heap_mode(HeapCollectMode::Full);
+        self.collect_via_heap_mode(HeapCollectMode::FullAndPromote);
         let numobjs = {
             let mut g = self._state.global_mut();
-            g.heap.promote_all_to_old();
             g.finalizers.promote_all_pending_to_old();
             g.heap.allgc_count()
         };
@@ -4964,13 +4977,21 @@ impl<'a> GcHandle<'a> {
     }
 
     fn fullgen(&self) -> usize {
-        self.enter_incremental_mode();
+        {
+            let mut g = self._state.global_mut();
+            g.finalizers.reset_generation_boundaries();
+            g.gckind = GcKind::Incremental as u8;
+            g.lastatomic = 0;
+        }
         self.enter_generational_mode()
     }
 
     fn stepgenfull(&self, lastatomic: usize) {
         if self._state.global().gckind == GcKind::Generational as u8 {
-            self.enter_incremental_mode();
+            let mut g = self._state.global_mut();
+            g.finalizers.reset_generation_boundaries();
+            g.gckind = GcKind::Incremental as u8;
+            g.lastatomic = 0;
         }
         self.collect_via_heap_mode(HeapCollectMode::Full);
         let newatomic = self._state.global().heap.allgc_count().max(1);
@@ -5058,7 +5079,9 @@ impl<'a> GcHandle<'a> {
             let g = state_ref.global.borrow();
             let pending = match mode {
                 HeapCollectMode::Minor => g.finalizers.pending_minor_snapshot(),
-                HeapCollectMode::Full | HeapCollectMode::Step => g.finalizers.pending_snapshot(),
+                HeapCollectMode::Full | HeapCollectMode::FullAndPromote | HeapCollectMode::Step => {
+                    g.finalizers.pending_snapshot()
+                }
             };
             (pending, g.threads.len(), g.interned_lt.len())
         };
@@ -5256,6 +5279,9 @@ impl<'a> GcHandle<'a> {
             };
             match mode {
                 HeapCollectMode::Full => global.heap.full_collect_with_post_mark(&roots, hook),
+                HeapCollectMode::FullAndPromote => global
+                    .heap
+                    .full_collect_and_promote_with_post_mark(&roots, hook),
                 HeapCollectMode::Step => global.heap.step_with_post_mark(&roots, hook),
                 HeapCollectMode::Minor => global.heap.minor_collect_with_post_mark(&roots, hook),
             }
@@ -5801,6 +5827,7 @@ impl<'a> GcHandle<'a> {
         g.suspended_parent_stacks.clear();
         g.suspended_parent_open_upvals.clear();
         g.twups.clear();
+        lua_types::table::clear_thread_local_pools();
     }
 
     /// GC write barrier for a TValue.
@@ -6562,6 +6589,7 @@ pub fn new_state() -> Option<LuaState> {
         resume_value_pool: Vec::new(),
         resume_upval_slot_pool: Vec::new(),
         resume_flush_pool: Vec::new(),
+        _table_pool_guard: TablePoolDropGuard,
     };
 
     let global_rc = Rc::new(RefCell::new(global));

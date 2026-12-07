@@ -2366,6 +2366,11 @@ pub struct LuaState {
     /// Avoids borrowing `GlobalState` on every call edge when GC/finalizers
     /// are not currently due.
     pub gc_check_needed: bool,
+
+    /// Per-thread cache of bare C function pointers mirroring the append-only
+    /// `GlobalState.c_functions` table so `precall_c` avoids borrowing
+    /// `GlobalState` on every C call.
+    pub(crate) bare_c_fns: Vec<Option<LuaCFunction>>,
 }
 
 impl LuaState {
@@ -2381,6 +2386,30 @@ impl LuaState {
     /// Access the process-wide `GlobalState` mutably.
     pub fn global_mut(&self) -> std::cell::RefMut<'_, GlobalState> {
         self.global.borrow_mut()
+    }
+
+    /// Resolve a `LuaCFnPtr` registry index to its bare C function pointer
+    /// without borrowing `GlobalState` on cache hits.
+    #[inline(always)]
+    pub(crate) fn resolve_bare_c_fn(&mut self, f: LuaCFnPtr) -> Option<LuaCFunction> {
+        if let Some(&cached) = self.bare_c_fns.get(f) {
+            return cached;
+        }
+        self.sync_bare_c_fn(f)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_bare_c_fn(&mut self, f: LuaCFnPtr) -> Option<LuaCFunction> {
+        let g = self.global.borrow();
+        let start = self.bare_c_fns.len();
+        if g.c_functions.len() > start {
+            self.bare_c_fns.reserve(g.c_functions.len() - start);
+            for callable in &g.c_functions[start..] {
+                self.bare_c_fns.push(callable.as_bare());
+            }
+        }
+        self.bare_c_fns[f]
     }
 
     /// Clone the `Rc` handle to the GlobalState for sharing with a new coroutine.
@@ -6402,6 +6431,7 @@ pub fn new_thread(state: &mut LuaState, initial_body: Option<LuaValue>) -> Resul
         marked: 0,
         cached_thread_id: reserved_id,
         gc_check_needed: false,
+        bare_c_fns: Vec::new(),
     };
 
     preinit_thread(&mut new_thread, global_rc);
@@ -6682,6 +6712,7 @@ pub fn new_state() -> Option<LuaState> {
         marked: initial_marked,
         cached_thread_id: 0,
         gc_check_needed: false,
+        bare_c_fns: Vec::new(),
     };
 
     preinit_thread(&mut main_thread, global_rc.clone());

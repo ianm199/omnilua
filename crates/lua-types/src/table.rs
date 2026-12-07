@@ -2170,6 +2170,62 @@ impl LuaTable {
         Some(removed)
     }
 
+    /// Sort 1-based array slots `1..=n` in place under Lua's default `<`
+    /// ordering when all elements are plain comparable values (all integers,
+    /// all non-NaN numbers, or all strings) and lie inside the array part.
+    /// Returns `false` when any element needs metamethods, NaN error checks,
+    /// or hash-part access.
+    pub fn try_sort_array_default(&self, n: usize) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if n > inner.array.len() {
+            return false;
+        }
+        if n as u32 > inner.alimit {
+            inner.set_limit_to_size();
+        }
+        let slice = &mut inner.array[..n];
+        let mut all_int = true;
+        let mut all_num = true;
+        let mut all_str = true;
+        for v in slice.iter() {
+            match v {
+                LuaValue::Int(_) => {
+                    all_str = false;
+                }
+                LuaValue::Float(f) if !f.is_nan() => {
+                    all_int = false;
+                    all_str = false;
+                }
+                LuaValue::Str(_) => {
+                    all_int = false;
+                    all_num = false;
+                }
+                _ => return false,
+            }
+            if !all_num && !all_str {
+                return false;
+            }
+        }
+        if all_int {
+            slice.sort_unstable_by_key(|v| match *v {
+                LuaValue::Int(i) => i,
+                _ => unreachable!(),
+            });
+            true
+        } else if all_num {
+            slice.sort_unstable_by(cmp_lua_numbers);
+            true
+        } else if all_str {
+            slice.sort_unstable_by(|a, b| match (a, b) {
+                (LuaValue::Str(s1), LuaValue::Str(s2)) => cmp_lua_bytes(s1.as_bytes(), s2.as_bytes()),
+                _ => unreachable!(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
     /// Total occupied slots (array + hash) — used for legacy
     /// `len()` callers; prefer `getn` for the Lua `#` operator.
     pub fn len(&self) -> usize {
@@ -2423,6 +2479,73 @@ impl LuaTable {
 }
 
 // ── Free helpers ──────────────────────────────────────────────────────────────
+
+#[inline]
+fn cmp_int_float(i: i64, f: f64) -> std::cmp::Ordering {
+    const MIN_I64_F: f64 = -9223372036854775808.0;
+    const MAX_I64_PLUS1_F: f64 = 9223372036854775808.0;
+    if f < MIN_I64_F {
+        return std::cmp::Ordering::Greater;
+    }
+    if f >= MAX_I64_PLUS1_F {
+        return std::cmp::Ordering::Less;
+    }
+    let fl = f.floor();
+    let fi = fl as i64;
+    match i.cmp(&fi) {
+        std::cmp::Ordering::Equal => {
+            if f > fl {
+                std::cmp::Ordering::Less
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+        ord => ord,
+    }
+}
+
+#[inline]
+fn cmp_lua_numbers(a: &LuaValue, b: &LuaValue) -> std::cmp::Ordering {
+    match (*a, *b) {
+        (LuaValue::Int(x), LuaValue::Int(y)) => x.cmp(&y),
+        (LuaValue::Float(x), LuaValue::Float(y)) => {
+            if x < y {
+                std::cmp::Ordering::Less
+            } else if x > y {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+        (LuaValue::Int(i), LuaValue::Float(f)) => cmp_int_float(i, f),
+        (LuaValue::Float(f), LuaValue::Int(i)) => cmp_int_float(i, f).reverse(),
+        _ => unreachable!(),
+    }
+}
+
+#[inline]
+fn cmp_lua_bytes(mut s1: &[u8], mut s2: &[u8]) -> std::cmp::Ordering {
+    loop {
+        let z1 = s1.iter().position(|&b| b == 0).unwrap_or(s1.len());
+        let z2 = s2.iter().position(|&b| b == 0).unwrap_or(s2.len());
+        let ord = s1[..z1].cmp(&s2[..z2]);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        if z2 == s2.len() {
+            return if z1 == s1.len() {
+                std::cmp::Ordering::Equal
+            } else {
+                std::cmp::Ordering::Greater
+            };
+        }
+        if z1 == s1.len() {
+            return std::cmp::Ordering::Less;
+        }
+        s1 = &s1[z1 + 1..];
+        s2 = &s2[z2 + 1..];
+    }
+}
 
 /// True iff `v` is a collectable non-string LuaValue whose target was
 /// unreached during the mark phase. Strings are explicitly excluded.

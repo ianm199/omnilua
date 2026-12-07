@@ -1449,6 +1449,30 @@ pub type DynLibUnloadHook = fn(handle: DynLibId);
 /// same id shares pointer-identity; the state is wrapped in
 /// `Rc<RefCell<...>>` so `resume`/`yield` can mutate the child thread while
 /// the parent holds a borrow.
+/// Fast non-cryptographic hasher for internal monotonic `u64` thread IDs.
+#[derive(Default)]
+pub struct U64FastHasher(u64);
+
+impl std::hash::Hasher for U64FastHasher {
+    #[inline(always)]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline(always)]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517cc1b727220a95).wrapping_add(b as u64);
+        }
+    }
+    #[inline(always)]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = i.wrapping_mul(0x517cc1b727220a95);
+    }
+}
+
+pub type ThreadIdMap<V> =
+    std::collections::HashMap<u64, V, std::hash::BuildHasherDefault<U64FastHasher>>;
+
 pub struct ThreadRegistryEntry {
     /// The owned coroutine `LuaState`. Wrapped in `Rc<RefCell<...>>` so
     /// that `coroutine.resume` can borrow the child mutably while the
@@ -1797,7 +1821,7 @@ pub struct GlobalState {
     /// stored here — its `LuaState` is owned externally by the embedder.
     /// `main_thread_id` is reserved as `0` and a `LuaValue::Thread`
     /// carrying id `0` is recognized as the main thread by lookup helpers.
-    pub threads: std::collections::HashMap<u64, ThreadRegistryEntry>,
+    pub threads: ThreadIdMap<ThreadRegistryEntry>,
 
     /// Cached `LuaValue::Thread` payload for the main thread (id 0).
     /// Built once during `new_state` so every `push_thread` on the main
@@ -6579,7 +6603,7 @@ pub fn new_state() -> Option<LuaState> {
         twups: Vec::new(),
         panic: None,
         mainthread: None,
-        threads: std::collections::HashMap::new(),
+        threads: ThreadIdMap::default(),
         main_thread_value,
         current_thread_id: 0,
         closing_thread_id: None,

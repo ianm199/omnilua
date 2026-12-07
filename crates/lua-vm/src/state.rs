@@ -4466,6 +4466,7 @@ struct CollectRoots<'a> {
 #[derive(Clone, Copy)]
 enum HeapCollectMode {
     Full,
+    FullAndPromote,
     Step,
     Minor,
 }
@@ -4945,10 +4946,9 @@ impl<'a> GcHandle<'a> {
     }
 
     fn enter_generational_mode(&self) -> usize {
-        self.collect_via_heap_mode(HeapCollectMode::Full);
+        self.collect_via_heap_mode(HeapCollectMode::FullAndPromote);
         let numobjs = {
             let mut g = self._state.global_mut();
-            g.heap.promote_all_to_old();
             g.finalizers.promote_all_pending_to_old();
             g.heap.allgc_count()
         };
@@ -4964,13 +4964,21 @@ impl<'a> GcHandle<'a> {
     }
 
     fn fullgen(&self) -> usize {
-        self.enter_incremental_mode();
+        {
+            let mut g = self._state.global_mut();
+            g.finalizers.reset_generation_boundaries();
+            g.gckind = GcKind::Incremental as u8;
+            g.lastatomic = 0;
+        }
         self.enter_generational_mode()
     }
 
     fn stepgenfull(&self, lastatomic: usize) {
         if self._state.global().gckind == GcKind::Generational as u8 {
-            self.enter_incremental_mode();
+            let mut g = self._state.global_mut();
+            g.finalizers.reset_generation_boundaries();
+            g.gckind = GcKind::Incremental as u8;
+            g.lastatomic = 0;
         }
         self.collect_via_heap_mode(HeapCollectMode::Full);
         let newatomic = self._state.global().heap.allgc_count().max(1);
@@ -5058,7 +5066,9 @@ impl<'a> GcHandle<'a> {
             let g = state_ref.global.borrow();
             let pending = match mode {
                 HeapCollectMode::Minor => g.finalizers.pending_minor_snapshot(),
-                HeapCollectMode::Full | HeapCollectMode::Step => g.finalizers.pending_snapshot(),
+                HeapCollectMode::Full | HeapCollectMode::FullAndPromote | HeapCollectMode::Step => {
+                    g.finalizers.pending_snapshot()
+                }
             };
             (pending, g.threads.len(), g.interned_lt.len())
         };
@@ -5256,6 +5266,9 @@ impl<'a> GcHandle<'a> {
             };
             match mode {
                 HeapCollectMode::Full => global.heap.full_collect_with_post_mark(&roots, hook),
+                HeapCollectMode::FullAndPromote => global
+                    .heap
+                    .full_collect_and_promote_with_post_mark(&roots, hook),
                 HeapCollectMode::Step => global.heap.step_with_post_mark(&roots, hook),
                 HeapCollectMode::Minor => global.heap.minor_collect_with_post_mark(&roots, hook),
             }

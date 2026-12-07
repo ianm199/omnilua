@@ -1033,14 +1033,7 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     fn raw_set_int(&self, _state: &mut LuaState, k: i64, v: LuaValue) -> Result<(), LuaError> {
         match (**self).try_update_int(k, v) {
             Ok(()) => Ok(()),
-            Err(v) => {
-                let before = (**self).buffer_bytes();
-                let result = (**self).try_raw_set_int(k, v);
-                if result.is_ok() {
-                    account_table_buffer_delta(self, before);
-                }
-                result
-            }
+            Err(v) => raw_set_int_absent(self, k, v),
         }
     }
     /// The miss arm inserts a NEW short-string key, so the key itself is
@@ -1074,6 +1067,18 @@ impl LuaTableRefExt for GcRef<LuaTable> {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn raw_set_int_absent(t: &GcRef<LuaTable>, k: i64, v: LuaValue) -> Result<(), LuaError> {
+    let before = (**t).buffer_bytes();
+    let result = (**t).try_raw_set_int(k, v);
+    if result.is_ok() {
+        account_table_buffer_delta(t, before);
+    }
+    result
+}
+
+#[cold]
 #[inline(never)]
 fn raw_set_short_str_absent(
     t: &GcRef<LuaTable>,
@@ -3027,6 +3032,8 @@ impl LuaState {
     /// because every current caller passes `raise_error = true` and only
     /// cares about error propagation.
     ///
+    #[cold]
+    #[inline(never)]
     pub fn grow_stack(&mut self, n: i32, raise_error: bool) -> Result<(), LuaError> {
         crate::do_::grow_stack(self, n, raise_error).map(|_| ())
     }
@@ -3110,7 +3117,16 @@ impl LuaState {
     /// returns `false` for C frames identically to the pre-flatten fallback,
     /// without needing a frame-kind branch — that is the whole point of T2-C2.
     #[inline(always)]
-    pub fn ci_trap(&mut self, idx: CallInfoIdx) -> bool {
+    pub fn ci_trap(&self, idx: CallInfoIdx) -> bool {
+        if self.hookmask != 0 {
+            self.ci_trap_slow(idx)
+        } else {
+            false
+        }
+    }
+    #[cold]
+    #[inline(never)]
+    fn ci_trap_slow(&self, idx: CallInfoIdx) -> bool {
         self.call_info[idx.as_usize()].trap()
     }
     #[inline(always)]
@@ -4195,11 +4211,15 @@ impl LuaState {
     ///
     /// The C function reads `L->ci` directly, so the `_idx` argument is unused;
     /// the VM passes its locally tracked `ci` for symmetry with `trace_exec`.
+    #[cold]
+    #[inline(never)]
     pub fn trace_call(&mut self, _idx: CallInfoIdx) -> Result<bool, LuaError> {
         Ok(crate::debug::trace_call(self)? != 0)
     }
     /// returning `bool` for the trap flag. `_idx` is unused for the same reason
     /// as `trace_call`; `pc` is the 0-based index of the next instruction.
+    #[cold]
+    #[inline(never)]
     pub fn trace_exec(&mut self, _idx: CallInfoIdx, pc: u32) -> Result<bool, LuaError> {
         Ok(crate::debug::trace_exec(self, pc)? != 0)
     }
@@ -5908,6 +5928,8 @@ pub fn set_c_stack_limit(_state: &mut LuaState, _limit: u32) -> i32 {
 }
 
 /// Allocate a fresh `CallInfo` beyond the current frame and return its index.
+#[cold]
+#[inline(never)]
 pub(crate) fn extend_ci(state: &mut LuaState) -> CallInfoIdx {
     debug_assert!(
         state.call_info[state.ci.0 as usize].next.is_none(),

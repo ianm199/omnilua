@@ -4,113 +4,115 @@ use crate::value::LuaValue;
 use crate::StackIdx;
 use std::cell::Cell;
 
-/// Open/closed state of an [`UpVal`], stored in a single [`Cell`].
-///
-/// The open and closed states are mutually exclusive, so overlapping their
-/// storage in one enum keeps the payload at 24 bytes — `GcBox<UpVal>` = 48,
-/// one libmalloc size-class below the 56-byte three-`Cell` layout it replaces
-/// (#113 candidate 1: the 56→48 crossing drops the box from the 64-byte class
-/// into the 48-byte class). `Open` carries the owning thread id as a full
-/// `u64`; thread ids come from a globally monotonic, never-reused `u64`
-/// counter, so the domain must not be narrowed. `idx` is the stack slot the
-/// open upvalue refers to (the stack reallocates, so it is held by index).
-/// `Closed` owns the value.
-#[derive(Debug, Clone, Copy)]
-enum UpValState {
-    Open { thread_id: u64, idx: u32 },
-    Closed(LuaValue),
-}
-
 /// A closure upvalue. Open upvalues point at a slot on a thread's stack
 /// (referred to by index, since the stack reallocates). Closed upvalues
 /// own the value.
 ///
-/// State lives entirely in one [`Cell<UpValState>`] and is
-/// single-source-of-truth. Closing is terminal — there is no re-open path — so
-/// the state never reverts from `Closed` back to `Open`.
-///
-/// Read the open shape with [`try_open_payload`](UpVal::try_open_payload)
-/// (`None` once closed) and the closed payload with
-/// [`closed_value`](UpVal::closed_value) / [`try_closed_value`](UpVal::try_closed_value).
-/// The `Cell` layout lets `state.rs::upvalue_get` / `upvalue_set` short-circuit
-/// the Open path with zero borrow-guard overhead, which is the dominant cost in
-/// fibonacci-class recursion benchmarks.
+/// While open, `value` stores `LuaValue::Int(thread_id as i64)` and `idx`
+/// holds the stack slot index. Once closed, `open` is cleared and `value`
+/// holds the closed `LuaValue` directly in its own 8-byte-aligned `Cell` so
+/// `OP_SETUPVAL` writes a single 16-byte slot without an enum staging copy.
+/// Closing is terminal; an upvalue never reverts from closed to open.
 #[derive(Debug)]
 pub struct UpVal {
-    state: Cell<UpValState>,
+    value: Cell<LuaValue>,
+    idx: Cell<u32>,
+    open: Cell<bool>,
 }
 
-/// `UpVal` is a GC-boxed hot object; every byte multiplies across the live
-/// upvalue population (≈100k on closure_ops). The tagged-`Cell` layout keeps
-/// the payload at 24 bytes so `GcBox<UpVal>` is 48 bytes — one libmalloc class
-/// below the previous 56. Gated to 64-bit because the byte count is a
-/// pointer-width claim (the wasm32 build has a 32-bit layout).
+/// `UpVal` stays at 24 bytes so `GcBox<UpVal>` fits in the 48-byte class on
+/// 64-bit targets.
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<UpVal>() == 24);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<lua_gc::GcBox<UpVal>>() == 48);
 
 impl UpVal {
+    #[inline]
     pub fn open(thread_id: u64, idx: StackIdx) -> Self {
         UpVal {
-            state: Cell::new(UpValState::Open {
-                thread_id,
-                idx: idx.0,
-            }),
+            value: Cell::new(LuaValue::Int(thread_id as i64)),
+            idx: Cell::new(idx.0),
+            open: Cell::new(true),
         }
     }
 
+    #[inline]
     pub fn closed(v: LuaValue) -> Self {
         UpVal {
-            state: Cell::new(UpValState::Closed(v)),
+            value: Cell::new(v),
+            idx: Cell::new(0),
+            open: Cell::new(false),
         }
     }
 
+    #[inline(always)]
     pub fn is_open(&self) -> bool {
-        matches!(self.state.get(), UpValState::Open { .. })
-    }
-    pub fn is_closed(&self) -> bool {
-        matches!(self.state.get(), UpValState::Closed(_))
+        self.open.get()
     }
 
-    /// Zero-overhead read of the open shape used by `upvalue_get` /
-    /// `upvalue_set` and every out-of-crate consumer that inspects an open
-    /// upvalue's `(thread_id, idx)`. Returns `Some((thread_id, idx))` when the
-    /// upvalue is still open, `None` once it has been closed. `thread_id` is a
-    /// `u64` end-to-end so the never-reused monotonic id domain is preserved on
-    /// every target, including 32-bit `usize` ones (wasm32).
+    #[inline(always)]
+    pub fn is_closed(&self) -> bool {
+        !self.open.get()
+    }
+
+    /// Zero-overhead read of the open location `(thread_id, idx)`. Returns
+    /// `None` once the upvalue is closed.
     #[inline(always)]
     pub fn try_open_payload(&self) -> Option<(u64, StackIdx)> {
-        match self.state.get() {
-            UpValState::Open { thread_id, idx } => Some((thread_id, StackIdx(idx))),
-            UpValState::Closed(_) => None,
+        if !self.open.get() {
+            return None;
         }
+        let thread_id = match self.value.get() {
+            LuaValue::Int(id) => id as u64,
+            _ => unreachable!("open UpVal always stores thread_id in value"),
+        };
+        Some((thread_id, StackIdx(self.idx.get())))
     }
 
-    /// Returns the closed-side value. Callers must have confirmed the
-    /// upvalue is closed (`try_open_payload` returned `None`); an open upvalue
-    /// reports [`LuaValue::Nil`], matching the value its closed slot held under
-    /// the previous layout.
+    /// Returns the closed-side value. Returns `LuaValue::Nil` if called while
+    /// open.
     #[inline(always)]
     pub fn closed_value(&self) -> LuaValue {
-        match self.state.get() {
-            UpValState::Closed(v) => v,
-            UpValState::Open { .. } => LuaValue::Nil,
+        if self.open.get() {
+            LuaValue::Nil
+        } else {
+            self.value.get()
         }
     }
 
+    #[inline]
     pub fn close_with(&self, v: LuaValue) {
-        self.state.set(UpValState::Closed(v));
+        self.value.set(v);
+        self.open.set(false);
     }
 
+    #[inline(always)]
     pub fn set_closed_value(&self, v: LuaValue) {
-        self.state.set(UpValState::Closed(v));
+        self.value.set(v);
+        self.open.set(false);
     }
 
+    /// Overwrite the value of an upvalue the caller already knows is closed.
+    #[inline(always)]
+    pub fn set_already_closed_value(&self, v: LuaValue) {
+        debug_assert!(!self.open.get());
+        self.value.set(v);
+    }
+
+    /// Read the value of an upvalue the caller already knows is closed.
+    #[inline(always)]
+    pub fn already_closed_value(&self) -> LuaValue {
+        debug_assert!(!self.open.get());
+        self.value.get()
+    }
+
+    #[inline(always)]
     pub fn try_closed_value(&self) -> Option<LuaValue> {
-        match self.state.get() {
-            UpValState::Closed(v) => Some(v),
-            UpValState::Open { .. } => None,
+        if self.open.get() {
+            None
+        } else {
+            Some(self.value.get())
         }
     }
 }

@@ -1427,6 +1427,79 @@ impl TableInner {
         Err(value)
     }
 
+    #[inline(always)]
+    fn try_update_nonnil_short_str(
+        &mut self,
+        key: &GcRef<LuaString>,
+        value: LuaValue,
+    ) -> Result<(), LuaValue> {
+        debug_assert!(key.is_short());
+        if self.is_dummy() {
+            return Err(value);
+        }
+        let mut n = self.hashpow2_idx(key.hash());
+        loop {
+            if self.node[n].key_is_short_str() {
+                let ks = self.node[n].key_string();
+                if lua_string_content_eq(ks, key) {
+                    if matches!(self.node[n].value, LuaValue::Nil) {
+                        return Err(value);
+                    }
+                    self.node[n].value = value;
+                    return Ok(());
+                }
+            }
+            let nx = self.node[n].next;
+            if nx == 0 {
+                return Err(value);
+            }
+            n = (n as isize + nx as isize) as usize;
+        }
+    }
+
+    #[inline(always)]
+    fn try_update_nonnil_int(&mut self, key: i64, value: LuaValue) -> Result<(), LuaValue> {
+        let alimit = self.alimit as u64;
+        let uk = key as u64;
+        if uk.wrapping_sub(1) < alimit {
+            let slot = &mut self.array[(key - 1) as usize];
+            if matches!(slot, LuaValue::Nil) {
+                return Err(value);
+            }
+            *slot = value;
+            return Ok(());
+        }
+        if !self.is_real_asize() && alimit > 0 {
+            let masked = (uk.wrapping_sub(1)) & !(alimit.wrapping_sub(1));
+            if masked < alimit {
+                let slot = &mut self.array[(key - 1) as usize];
+                if matches!(slot, LuaValue::Nil) {
+                    return Err(value);
+                }
+                *slot = value;
+                return Ok(());
+            }
+        }
+        if !self.is_dummy() {
+            let mut n = self.hash_idx_for_int(key);
+            loop {
+                if self.node[n].key_is_int() && self.node[n].key_int() == key {
+                    if matches!(self.node[n].value, LuaValue::Nil) {
+                        return Err(value);
+                    }
+                    self.node[n].value = value;
+                    return Ok(());
+                }
+                let nx = self.node[n].next;
+                if nx == 0 {
+                    break;
+                }
+                n = (n as isize + nx as isize) as usize;
+            }
+        }
+        Err(value)
+    }
+
     /// Read a short-string key directly to a [`LuaValue`], mirroring the
     /// shape of [`Self::get_int_value`]: a single hash-chain walk that
     /// produces the slot's value without constructing an intermediate
@@ -1988,6 +2061,29 @@ impl LuaTable {
     pub fn try_update_int(&self, k: i64, v: LuaValue) -> Result<(), LuaValue> {
         let mut inner = self.inner.borrow_mut();
         inner.try_update_int(k, v)
+    }
+
+    /// Overwrite an existing non-nil short-string slot in one borrow so
+    /// tables with metatables can bypass `__newindex` without a separate probe.
+    #[inline(always)]
+    pub fn try_update_nonnil_short_str(
+        &self,
+        k: &GcRef<LuaString>,
+        v: LuaValue,
+    ) -> Result<(), LuaValue> {
+        if !k.is_short() {
+            return Err(v);
+        }
+        let mut inner = self.inner.borrow_mut();
+        inner.try_update_nonnil_short_str(k, v)
+    }
+
+    /// Overwrite an existing non-nil integer slot in one borrow so tables
+    /// with metatables can bypass `__newindex` without a separate probe.
+    #[inline(always)]
+    pub fn try_update_nonnil_int(&self, k: i64, v: LuaValue) -> Result<(), LuaValue> {
+        let mut inner = self.inner.borrow_mut();
+        inner.try_update_nonnil_int(k, v)
     }
 
     /// Generic-key path for [`Self::try_raw_set`]. Split out so the

@@ -7,12 +7,25 @@ use crate::opcode::Instruction;
 use crate::string::LuaString;
 use crate::value::LuaValue;
 use core::cell::{Cell, RefCell};
+use std::cell::OnceCell;
 
 #[derive(Debug)]
 pub struct LuaProto {
     pub numparams: u8,
     pub is_vararg: bool,
     pub maxstacksize: u8,
+    /// Bitmask of VM flag modes under which bytecode bounds have been verified.
+    /// Only set via [`LuaProto::mark_verified`] once the proto is frozen in a
+    /// `GcRef`, ensuring `code`, `k`, `p`, `upvalues`, and `maxstacksize` stay
+    /// immutable after verification.
+    verified_mask: Cell<u8>,
+    /// Mode bit for which `exec_code` was constructed (0 when uninitialized).
+    exec_code_mode: Cell<u8>,
+    /// Cached base pointer of the active hookless instruction stream
+    /// (`exec_code` when built for the current mode, otherwise `code`).
+    /// Placed in the first cache line alongside `k` and `numparams`/`maxstacksize`
+    /// so frame entry and return load it unconditionally without extra branches.
+    exec_code_raw: Cell<*const Instruction>,
     pub upvalues: Vec<UpvalDesc>,
     pub k: Vec<LuaValue>,
     pub code: Vec<Instruction>,
@@ -41,11 +54,10 @@ pub struct LuaProto {
     /// Whether the named vararg parameter must be materialized as a real table.
     /// If false, indexed reads can be served directly from hidden vararg slots.
     pub vararg_table_needed: bool,
-    /// Bitmask of VM flag modes under which bytecode bounds have been verified.
-    /// Only set via [`LuaProto::mark_verified`] once the proto is frozen in a
-    /// `GcRef`, ensuring `code`, `k`, `p`, `upvalues`, and `maxstacksize` stay
-    /// immutable after verification.
-    verified_mask: Cell<u8>,
+    /// Quickened internal bytecode with 1-to-1 PC correspondence to `code`.
+    /// Built lazily on first verified execution; `code` stays untouched for
+    /// `string.dump`, debug hooks, and error line mapping.
+    exec_code: OnceCell<Box<[Instruction]>>,
 }
 
 impl LuaProto {
@@ -68,6 +80,9 @@ impl LuaProto {
             vararg_table_reg: None,
             vararg_table_needed: false,
             verified_mask: Cell::new(0),
+            exec_code_mode: Cell::new(0),
+            exec_code_raw: Cell::new(core::ptr::null()),
+            exec_code: OnceCell::new(),
         }
     }
 
@@ -81,6 +96,31 @@ impl LuaProto {
         proto
             .verified_mask
             .set(proto.verified_mask.get() | mode_bit);
+    }
+
+    #[inline]
+    pub fn set_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, exec: Box<[Instruction]>) {
+        debug_assert_eq!(exec.len(), proto.code.len());
+        let ptr = exec.as_ptr();
+        if proto.exec_code.set(exec).is_ok() {
+            proto.exec_code_mode.set(mode_bit);
+            proto.exec_code_raw.set(ptr);
+        } else if proto.exec_code_mode.get() != mode_bit {
+            proto.exec_code_raw.set(proto.code.as_ptr());
+        }
+    }
+
+    #[inline(always)]
+    pub fn exec_code_ptr(&self) -> *const Instruction {
+        let ptr = self.exec_code_raw.get();
+        debug_assert!(!ptr.is_null());
+        ptr
+    }
+
+    /// Safe view of the quickened instruction slice once built.
+    #[inline]
+    pub fn exec_code_slice(&self) -> Option<&[Instruction]> {
+        self.exec_code.get().map(|b| &**b)
     }
 
     /// Bytes owned outside the `GcBox` header/object allocation.

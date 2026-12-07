@@ -312,6 +312,37 @@ fn gethook_with_no_hook_is_nil_all_versions() {
     }
 }
 
+/// Enabling a hook mid-loop inside a function using quickened superinstructions
+/// transfers cleanly to hooked execution, fires hooks, and preserves results.
+/// Also verifies self-index metatable caching invalidates when `__index` changes.
+#[test]
+fn sethook_mid_frame_and_self_index_invalidation_all_versions() {
+    let probe = "local x = 0\n\
+                 local function inc() x = x + 1; return x end\n\
+                 local C = {}\n\
+                 C.__index = C\n\
+                 function C:f() return 10 end\n\
+                 local o = setmetatable({}, C)\n\
+                 local a = o:f() + o:f()\n\
+                 C.__index = { f = function() return 25 end }\n\
+                 local b = o:f()\n\
+                 local fires = 0\n\
+                 local s = 0\n\
+                 for i = 1, 60 do\n\
+                   if i == 20 then debug.sethook(function() fires = fires + 1 end, '', 5) end\n\
+                   s = s + inc()\n\
+                 end\n\
+                 debug.sethook()\n\
+                 return tostring(a)..'|'..tostring(b)..'|'..tostring(s)..'|'..tostring(fires > 10)";
+    for v in ALL_VERSIONS {
+        assert_eq!(
+            eval_str(v, probe),
+            "20|25|1830|true",
+            "mid-frame hook / self-index invalidation diverged under {v:?}"
+        );
+    }
+}
+
 // ── cross-thread getinfo (issue #277 item 2) ────────────────────────────────
 
 /// `debug.getinfo(co, level, ...)` from the main thread against a coroutine

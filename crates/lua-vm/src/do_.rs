@@ -485,6 +485,8 @@ fn fire_tail_returns(state: &mut LuaState, ci_idx: CallInfoIdx) -> Result<(), Lu
 
 /// Executes a return hook and corrects `oldpc`.
 ///
+#[cold]
+#[inline(never)]
 fn rethook(state: &mut LuaState, ci_idx: CallInfoIdx, nres: i32) -> Result<(), LuaError> {
     if state.hookmask & LUA_MASKRET != 0 {
         let first_res = state.top_idx().0 as i32 - nres;
@@ -723,9 +725,17 @@ fn prep_call_info(
     ci.callstatus = mask;
     ci.call_metamethods = call_metamethods;
     ci.top = top_idx;
-    ci.u = crate::state::CallInfoFrame::lua_default();
+    ci.u.savedpc = 0;
+    ci.u.nextraargs = 0;
     state.ci = ci_idx;
     ci_idx
+}
+
+#[cold]
+#[inline(never)]
+fn call_c_hook(state: &mut LuaState, func_idx: StackIdx) -> Result<(), LuaError> {
+    let narg = (state.top_idx().0 as i32 - func_idx.0 as i32) - 1;
+    hook(state, LUA_HOOKCALL, -1, 1, narg)
 }
 
 /// Pre-call for C functions: sets up a CallInfo, fires the call hook if needed,
@@ -747,15 +757,23 @@ fn precall_c(
         state.gc_check_step();
     }
 
-    let top_idx = state.top_idx();
-    let ci_idx = prep_call_info(
-        state,
-        func_idx,
-        nresults,
-        CIST_C,
-        top_idx + LUA_MINSTACK,
-        call_metamethods,
-    );
+    let prev_ci = state.ci;
+    let top_idx = state.top;
+    let ci_idx = match state.call_info[prev_ci.as_usize()].next {
+        Some(idx) => idx,
+        None => crate::state::extend_ci(state),
+    };
+    {
+        let ci = &mut state.call_info[ci_idx.as_usize()];
+        ci.tailcalls = 0;
+        ci.func = func_idx;
+        ci.nresults = nresults as i16;
+        ci.callstatus = CIST_C;
+        ci.call_metamethods = call_metamethods;
+        ci.top = top_idx + LUA_MINSTACK;
+        ci.u.k = None;
+    }
+    state.ci = ci_idx;
 
     debug_assert!(
         state.get_ci(ci_idx).top.0 <= state.stack_last.0,
@@ -765,13 +783,10 @@ fn precall_c(
     );
 
     if state.hookmask & LUA_MASKCALL != 0 {
-        let narg = (state.top_idx().0 as i32 - func_idx.0 as i32) - 1;
-        hook(state, LUA_HOOKCALL, -1, 1, narg)?;
+        call_c_hook(state, func_idx)?;
     }
 
-    // A bare function pointer is copied out of the registry; only a boxed
-    // Rust closure needs its refcount held across the call.
-    let bare = state.global().c_functions[f].as_bare();
+    let bare = state.resolve_bare_c_fn(f);
     let n = match bare {
         Some(cfunc) => cfunc(state)?,
         None => call_rust_callable(state, f)?,
@@ -782,7 +797,58 @@ fn precall_c(
         "C function returned more values than available"
     );
 
-    poscall(state, ci_idx, n)?;
+    if state.hookmask == 0 && nresults >= 0 {
+        let dst = func_idx.0 as usize;
+        let top_u = state.top.0 as usize;
+        let src = top_u - n as usize;
+        match nresults {
+            0 => {
+                state.top = func_idx;
+            }
+            1 => {
+                let v = if n == 0 {
+                    LuaValue::Nil
+                } else {
+                    state.stack[src].val.load()
+                };
+                state.stack[dst].val = v;
+                state.top = func_idx + 1;
+            }
+            2 => {
+                let v0 = if n >= 1 {
+                    state.stack[src].val.load()
+                } else {
+                    LuaValue::Nil
+                };
+                let v1 = if n >= 2 {
+                    state.stack[src + 1].val.load()
+                } else {
+                    LuaValue::Nil
+                };
+                state.stack[dst].val = v0;
+                state.stack[dst + 1].val = v1;
+                state.top = func_idx + 2;
+            }
+            _ => {
+                let wanted = nresults as usize;
+                let end = dst + wanted;
+                if end > state.stack.len() {
+                    state.set_top(func_idx + nresults);
+                }
+                let actual = (n as usize).min(wanted);
+                for k in 0..actual {
+                    state.stack[dst + k].val = state.stack[src + k].val.load();
+                }
+                for k in actual..wanted {
+                    state.stack[dst + k].val = LuaValue::Nil;
+                }
+                state.top = func_idx + nresults;
+            }
+        }
+        state.ci = prev_ci;
+    } else {
+        poscall(state, ci_idx, n)?;
+    }
     Ok(n)
 }
 

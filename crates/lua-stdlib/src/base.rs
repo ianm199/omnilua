@@ -1154,6 +1154,27 @@ pub(crate) fn pairs_fn(state: &mut LuaState) -> Result<usize, LuaError> {
 /// `global()` borrow stays out of the hot iteration path (cf. the string
 /// packet's `gmatch_aux` const-split). The `RAW` const folds at monomorphization.
 fn ipairs_step<const RAW: bool>(state: &mut LuaState) -> Result<usize, LuaError> {
+    let base = state.call_info[state.ci.as_usize()].func.0 as usize + 1;
+    let top_u = state.top.0 as usize;
+    if !RAW && top_u >= base + 2 {
+        if let (LuaValue::Table(tbl), LuaValue::Int(i)) = (
+            &state.stack[base].val,
+            &state.stack[base + 1].val,
+        ) {
+            let tbl = *tbl;
+            if !tbl.has_metatable() {
+                let next_i = (*i as u64).wrapping_add(1u64) as i64;
+                let v = tbl.get_int(next_i);
+                if matches!(v, LuaValue::Nil) {
+                    state.push(LuaValue::Nil);
+                    return Ok(1);
+                }
+                state.push(LuaValue::Int(next_i));
+                state.push(v);
+                return Ok(2);
+            }
+        }
+    }
     let i = match lua_vm::api::positive_index_value(state, 2) {
         LuaValue::Int(i) => i,
         _ => state.check_arg_integer(2)?,

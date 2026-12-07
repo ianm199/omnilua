@@ -2676,6 +2676,41 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                             } else {
                                 state.stack[ra.0 as usize].val = LuaValue::Nil;
                             }
+                        } else if let (LuaValue::Str(_), LuaValue::Str(ks)) = (rb_v, key) {
+                            let (idx_name, str_mt) = {
+                                let g = state.global();
+                                (
+                                    g.tmname[TagMethod::Index as usize],
+                                    g.mt[lua_types::LuaType::String as usize],
+                                )
+                            };
+                            let resolved = if let Some(mt) = str_mt {
+                                if let LuaValue::Table(idx_tbl) = mt.get_short_str(&idx_name) {
+                                    let v = idx_tbl.get_short_str(&ks);
+                                    if !matches!(v, LuaValue::Nil) || !idx_tbl.has_metatable() {
+                                        state.stack[ra.0 as usize].val = v;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            };
+                            if !resolved {
+                                finish_get_slow(
+                                    state,
+                                    ci,
+                                    pc,
+                                    &mut trap,
+                                    rb_v,
+                                    key,
+                                    ra,
+                                    Some(rb_idx),
+                                )?;
+                            }
                         } else {
                             finish_get_slow(
                                 state,

@@ -3014,6 +3014,8 @@ impl LuaState {
     /// because every current caller passes `raise_error = true` and only
     /// cares about error propagation.
     ///
+    #[cold]
+    #[inline(never)]
     pub fn grow_stack(&mut self, n: i32, raise_error: bool) -> Result<(), LuaError> {
         crate::do_::grow_stack(self, n, raise_error).map(|_| ())
     }
@@ -5881,6 +5883,8 @@ pub fn set_c_stack_limit(_state: &mut LuaState, _limit: u32) -> i32 {
 }
 
 /// Allocate a fresh `CallInfo` beyond the current frame and return its index.
+#[cold]
+#[inline(never)]
 pub(crate) fn extend_ci(state: &mut LuaState) -> CallInfoIdx {
     debug_assert!(
         state.call_info[state.ci.0 as usize].next.is_none(),

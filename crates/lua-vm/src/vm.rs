@@ -1923,7 +1923,10 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
         // call returns, without resetting trap.
         'returning: loop {
             let ci_slot = ci.as_usize();
-            let func_idx = state.call_info[ci_slot].func;
+            let (func_idx, mut pc) = {
+                let ci_ref = &state.call_info[ci_slot];
+                (ci_ref.func, ci_ref.saved_pc())
+            };
             let cl = match state.stack[func_idx.0 as usize].val {
                 LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) => c,
                 _ => {
@@ -1934,13 +1937,12 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
             };
             let code: &[Instruction] = &cl.proto.code;
             let constants = &cl.proto.k;
-            // pc is an index into proto.code (u32)
-            let mut pc: u32 = state.call_info[ci_slot].saved_pc();
 
+            let mut base: StackIdx = func_idx + 1;
             if trap {
                 trap = state.trace_call(ci)?;
+                base = state.ci_base(ci);
             }
-            let mut base: StackIdx = state.call_info[ci.as_usize()].func + 1;
 
             // ── Main dispatch loop ──────────────────────────────────────────
             'dispatch: loop {
@@ -2435,51 +2437,39 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── Arithmetic with K constant operand ─────────────────────
                     OpCode::AddK => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let kidx = i.arg_c() as usize;
-                        if let (Some(i1), Some(i2)) =
-                            (state.get_int_at(rb), state.proto_const_int(&cl, kidx))
-                        {
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let kv = constants[i.arg_c() as usize];
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(intop_add(i1, i2)));
-                        } else if let (Some(n1), Some(n2)) =
-                            (state.get_num_at(rb), state.proto_const_num(&cl, kidx))
-                        {
+                            state.stack[ra].val = LuaValue::Int(intop_add(i1, i2));
+                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 + n2));
+                            state.stack[ra].val = LuaValue::Float(n1 + n2);
                         }
                     }
                     OpCode::SubK => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let kidx = i.arg_c() as usize;
-                        if let (Some(i1), Some(i2)) =
-                            (state.get_int_at(rb), state.proto_const_int(&cl, kidx))
-                        {
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let kv = constants[i.arg_c() as usize];
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(intop_sub(i1, i2)));
-                        } else if let (Some(n1), Some(n2)) =
-                            (state.get_num_at(rb), state.proto_const_num(&cl, kidx))
-                        {
+                            state.stack[ra].val = LuaValue::Int(intop_sub(i1, i2));
+                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 - n2));
+                            state.stack[ra].val = LuaValue::Float(n1 - n2);
                         }
                     }
                     OpCode::MulK => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let kidx = i.arg_c() as usize;
-                        if let (Some(i1), Some(i2)) =
-                            (state.get_int_at(rb), state.proto_const_int(&cl, kidx))
-                        {
+                        let ra = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let kv = constants[i.arg_c() as usize];
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, kv) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(intop_mul(i1, i2)));
-                        } else if let (Some(n1), Some(n2)) =
-                            (state.get_num_at(rb), state.proto_const_num(&cl, kidx))
-                        {
+                            state.stack[ra].val = LuaValue::Int(intop_mul(i1, i2));
+                        } else if let (Some(n1), Some(n2)) = (number_value(rb_v), number_value(kv)) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 * n2));
+                            state.stack[ra].val = LuaValue::Float(n1 * n2);
                         }
                     }
                     OpCode::ModK => {
@@ -2567,12 +2557,9 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     }
                     // ── Arithmetic with register operands ──────────────────────
                     OpCode::Add => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let rc = base + i.arg_c();
-                        let ra_u = ra.0 as usize;
-                        let rb_v = state.stack[rb.0 as usize].val;
-                        let rc_v = state.stack[rc.0 as usize].val;
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
                         if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
                             pc += 1;
                             state.stack[ra_u].val = LuaValue::Int(intop_add(i1, i2));
@@ -2584,12 +2571,9 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         }
                     }
                     OpCode::Sub => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let rc = base + i.arg_c();
-                        let ra_u = ra.0 as usize;
-                        let rb_v = state.stack[rb.0 as usize].val;
-                        let rc_v = state.stack[rc.0 as usize].val;
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
                         if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
                             pc += 1;
                             state.stack[ra_u].val = LuaValue::Int(intop_sub(i1, i2));
@@ -2601,15 +2585,17 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         }
                     }
                     OpCode::Mul => {
-                        let ra = base + i.arg_a();
-                        let rb = base + i.arg_b();
-                        let rc = base + i.arg_c();
-                        if let Some((i1, i2)) = state.get_int_pair_at(rb, rc) {
+                        let ra_u = (base + i.arg_a()).0 as usize;
+                        let rb_v = state.stack[(base + i.arg_b()).0 as usize].val;
+                        let rc_v = state.stack[(base + i.arg_c()).0 as usize].val;
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (rb_v, rc_v) {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Int(intop_mul(i1, i2)));
-                        } else if let Some((n1, n2)) = state.get_num_pair_at(rb, rc) {
+                            state.stack[ra_u].val = LuaValue::Int(intop_mul(i1, i2));
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value(rb_v), number_value(rc_v))
+                        {
                             pc += 1;
-                            state.set_at(ra, LuaValue::Float(n1 * n2));
+                            state.stack[ra_u].val = LuaValue::Float(n1 * n2);
                         }
                     }
                     OpCode::Mod => {
@@ -3090,7 +3076,9 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                         let b = i.arg_b();
                         let nresults = i.arg_c() as i32 - 1;
                         if b != 0 {
-                            state.set_top(ra + b);
+                            let new_top = ra + b;
+                            debug_assert!((new_top.0 as usize) <= state.stack.len());
+                            state.set_top_idx(new_top);
                         }
                         state.set_ci_savedpc(ci, pc); // savepc
                         let had_hook = state.hookmask != 0;
@@ -3192,45 +3180,66 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                     //    goto ret;
                     OpCode::Return0 => {
                         if state.hookmask == 0 {
-                            let ci_slot = ci.as_usize();
-                            let nres = state.call_info[ci_slot].nresults as i32;
-                            state.ci = state.call_info[ci_slot]
+                            let frame = &state.call_info[ci.as_usize()];
+                            let nres = frame.nresults as i32;
+                            let is_fresh = (frame.callstatus & crate::state::CIST_FRESH) != 0;
+                            let prev = frame
                                 .previous
                                 .expect("RETURN0: returning frame has no previous CallInfo");
+                            state.ci = prev;
                             state.top = base - 1;
-                            for _ in 0..nres.max(0) {
-                                state.push(LuaValue::Nil);
+                            if nres > 0 {
+                                for _ in 0..nres {
+                                    state.push(LuaValue::Nil);
+                                }
                             }
+                            if is_fresh {
+                                return Ok(());
+                            }
+                            ci = prev;
+                            continue 'returning;
                         } else {
                             return0_hook(state, ci, base, i, pc, &mut trap)?;
+                            break 'dispatch;
                         }
-                        break 'dispatch; // goto ret
                     }
                     // ── OP_RETURN1 ─────────────────────────────────────────────
                     //    else { nres = ci->nresults; ci = ci->previous; ...handle results... }
                     //    goto ret;
                     OpCode::Return1 => {
                         if state.hookmask == 0 {
-                            let ci_slot = ci.as_usize();
-                            let nres = state.call_info[ci_slot].nresults as i32;
-                            state.ci = state.call_info[ci_slot]
+                            let frame = &state.call_info[ci.as_usize()];
+                            let nres = frame.nresults as i32;
+                            let is_fresh = (frame.callstatus & crate::state::CIST_FRESH) != 0;
+                            let prev = frame
                                 .previous
                                 .expect("RETURN1: returning frame has no previous CallInfo");
-                            if nres == 0 {
+                            state.ci = prev;
+                            if nres == 1 {
+                                let ra = base + i.arg_a();
+                                state.stack[(base - 1).0 as usize].val =
+                                    state.stack[ra.0 as usize].val.load();
+                                state.top = base;
+                            } else if nres == 0 {
                                 state.top = base - 1;
                             } else {
                                 let ra = base + i.arg_a();
                                 state.stack[(base - 1).0 as usize].val =
-                                    state.stack[ra.0 as usize].val.load(); // at least this result
+                                    state.stack[ra.0 as usize].val.load();
                                 state.top = base;
                                 for _ in 1..nres.max(0) {
                                     state.push(LuaValue::Nil);
                                 }
                             }
+                            if is_fresh {
+                                return Ok(());
+                            }
+                            ci = prev;
+                            continue 'returning;
                         } else {
                             return1_hook(state, ci, base, i, pc, &mut trap)?;
+                            break 'dispatch;
                         }
-                        break 'dispatch; // goto ret
                     }
                     // ── OP_FORLOOP ─────────────────────────────────────────────
                     //    else if (floatforloop(ra)) pc -= GETARG_Bx(i)

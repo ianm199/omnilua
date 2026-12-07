@@ -706,7 +706,7 @@ fn prep_call_info(
     mask: u16,
     top_idx: StackIdx,
     call_metamethods: u8,
-) -> Result<CallInfoIdx, LuaError> {
+) -> CallInfoIdx {
     debug_assert!(
         mask & crate::state::CIST_TRAP == 0,
         "prep_call_info must not be handed a pre-set trap bit"
@@ -725,7 +725,7 @@ fn prep_call_info(
     ci.top = top_idx;
     ci.u = crate::state::CallInfoFrame::lua_default();
     state.ci = ci_idx;
-    Ok(ci_idx)
+    ci_idx
 }
 
 /// Pre-call for C functions: sets up a CallInfo, fires the call hook if needed,
@@ -755,7 +755,7 @@ fn precall_c(
         CIST_C,
         top_idx + LUA_MINSTACK,
         call_metamethods,
-    )?;
+    );
 
     debug_assert!(
         state.get_ci(ci_idx).top.0 <= state.stack_last.0,
@@ -909,7 +909,7 @@ pub(crate) fn precall(
             }
 
             let ci_idx =
-                prep_call_info(state, func_idx, nresults, 0, func_idx + 1 + fsize as i32, 0)?;
+                prep_call_info(state, func_idx, nresults, 0, func_idx + 1 + fsize as i32, 0);
 
             if narg < nfixparams {
                 fill_missing_params(state, narg, nfixparams);
@@ -983,7 +983,7 @@ fn precall_slow(
                     0,
                     func_idx + 1 + fsize as i32,
                     call_metamethods,
-                )?;
+                );
 
                 if narg < nfixparams {
                     fill_missing_params(state, narg, nfixparams);

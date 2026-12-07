@@ -1972,6 +1972,19 @@ pub struct GlobalState {
     /// (stack index + mutated value per cross-thread upvalue). Popped, filled,
     /// drained back to the parent stack, then parked empty.
     pub resume_flush_pool: Vec<Vec<(StackIdx, LuaValue)>>,
+
+    /// Declared after `heap` so its `Drop` runs after `Heap::drop` releases
+    /// tables into the thread-local slice pools, returning pooled buffers to
+    /// the allocator when a VM shuts down.
+    _table_pool_guard: TablePoolDropGuard,
+}
+
+struct TablePoolDropGuard;
+
+impl Drop for TablePoolDropGuard {
+    fn drop(&mut self) {
+        lua_types::table::clear_thread_local_pools();
+    }
 }
 
 /// `LUA_MASKCOUNT` (`1 << LUA_HOOKCOUNT`) — the count-hook event mask the
@@ -5814,6 +5827,7 @@ impl<'a> GcHandle<'a> {
         g.suspended_parent_stacks.clear();
         g.suspended_parent_open_upvals.clear();
         g.twups.clear();
+        lua_types::table::clear_thread_local_pools();
     }
 
     /// GC write barrier for a TValue.
@@ -6575,6 +6589,7 @@ pub fn new_state() -> Option<LuaState> {
         resume_value_pool: Vec::new(),
         resume_upval_slot_pool: Vec::new(),
         resume_flush_pool: Vec::new(),
+        _table_pool_guard: TablePoolDropGuard,
     };
 
     let global_rc = Rc::new(RefCell::new(global));

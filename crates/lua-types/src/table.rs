@@ -284,6 +284,111 @@ fn frexp(x: f64) -> (f64, i32) {
 
 // ── TableInner ─────────────────────────────────────────────────────────────────
 
+const NODE_POOL_MAX_LSIZE: usize = 3; // power-of-two lengths 1, 2, 4, 8
+const NODE_POOL_CAP: usize = 8192;
+const ARRAY_POOL_MAX_LEN: usize = 8; // exact lengths 1..=8
+const ARRAY_POOL_CAP: usize = 2048;
+
+thread_local! {
+    static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> =
+        const { RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) };
+    static SMALL_ARRAY_POOL: RefCell<[Vec<Box<[LuaValue]>>; ARRAY_POOL_MAX_LEN]> = const {
+        RefCell::new([
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        ])
+    };
+}
+
+/// Release all cached small table node and array slices on the current thread.
+pub fn clear_thread_local_pools() {
+    SMALL_NODE_POOL.with(|pool| {
+        if let Ok(mut buckets) = pool.try_borrow_mut() {
+            for bucket in buckets.iter_mut() {
+                *bucket = Vec::new();
+            }
+        }
+    });
+    SMALL_ARRAY_POOL.with(|pool| {
+        if let Ok(mut buckets) = pool.try_borrow_mut() {
+            for bucket in buckets.iter_mut() {
+                *bucket = Vec::new();
+            }
+        }
+    });
+}
+
+#[inline]
+fn alloc_node_slice(lsize: u8) -> Box<[TableNode]> {
+    let idx = lsize as usize;
+    if idx <= NODE_POOL_MAX_LSIZE {
+        if let Some(buf) = SMALL_NODE_POOL.with(|pool| pool.borrow_mut()[idx].pop()) {
+            return buf;
+        }
+    }
+    let actual_size = 1usize << lsize;
+    let nodes: Vec<TableNode> = (0..actual_size).map(|_| TableNode::empty()).collect();
+    nodes.into_boxed_slice()
+}
+
+#[inline]
+fn recycle_node_slice(mut buf: Box<[TableNode]>, lsize: u8) {
+    let idx = lsize as usize;
+    if idx <= NODE_POOL_MAX_LSIZE && buf.len() == (1usize << idx) {
+        let _ = SMALL_NODE_POOL.try_with(|pool| {
+            let mut pools = pool.borrow_mut();
+            let bucket = &mut pools[idx];
+            if bucket.len() < NODE_POOL_CAP {
+                for n in buf.iter_mut() {
+                    *n = TableNode::empty();
+                }
+                bucket.push(buf);
+            }
+        });
+    }
+}
+
+#[inline]
+fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
+    if len == 0 {
+        return Box::default();
+    }
+    if len <= ARRAY_POOL_MAX_LEN {
+        if let Some(buf) = SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop()) {
+            return buf;
+        }
+    }
+    vec![LuaValue::Nil; len].into_boxed_slice()
+}
+
+#[inline]
+fn recycle_array_slice(mut buf: Box<[LuaValue]>) {
+    let len = buf.len();
+    if (1..=ARRAY_POOL_MAX_LEN).contains(&len) {
+        let _ = SMALL_ARRAY_POOL.try_with(|pool| {
+            let mut pools = pool.borrow_mut();
+            let bucket = &mut pools[len - 1];
+            if bucket.len() < ARRAY_POOL_CAP {
+                buf.fill(LuaValue::Nil);
+                bucket.push(buf);
+            }
+        });
+    }
+}
+
+impl Drop for TableInner {
+    fn drop(&mut self) {
+        if !self.node.is_empty() {
+            let buf = std::mem::take(&mut self.node);
+            recycle_node_slice(buf, self.lsizenode);
+        }
+        if !self.array.is_empty() {
+            let buf = std::mem::take(&mut self.array);
+            recycle_array_slice(buf);
+        }
+    }
+}
+
 /// Hybrid array + hash storage backing a [`LuaTable`].
 ///
 /// All mutating algorithms live as `&mut TableInner` methods so they
@@ -750,8 +855,12 @@ impl TableInner {
     }
 
     fn set_node_vector(&mut self, size: u32) -> Result<(), LuaError> {
+        let old = std::mem::take(&mut self.node);
+        let old_lsize = self.lsizenode;
+        if !old.is_empty() {
+            recycle_node_slice(old, old_lsize);
+        }
         if size == 0 {
-            self.node = Box::default();
             self.lsizenode = 0;
             self.lastfree = NO_LASTFREE;
         } else {
@@ -760,8 +869,7 @@ impl TableInner {
                 return Err(LuaError::runtime(format_args!("table overflow")));
             }
             let actual_size = 1u32 << lsize;
-            let nodes: Vec<TableNode> = (0..actual_size).map(|_| TableNode::empty()).collect();
-            self.node = nodes.into_boxed_slice();
+            self.node = alloc_node_slice(lsize as u8);
             self.lsizenode = lsize as u8;
             self.lastfree = actual_size;
         }
@@ -779,10 +887,15 @@ impl TableInner {
     fn resize(&mut self, new_asize: u32, nhsize: u32) -> Result<(), LuaError> {
         let old_asize = self.set_limit_to_size();
 
-        let (mut new_hash_node, mut new_hash_lsize, mut new_hash_lastfree) = {
-            let mut tmp = TableInner::new();
-            tmp.set_node_vector(nhsize)?;
-            (tmp.node, tmp.lsizenode, tmp.lastfree)
+        let (mut new_hash_node, mut new_hash_lsize, mut new_hash_lastfree) = if nhsize == 0 {
+            (Box::default(), 0u8, NO_LASTFREE)
+        } else {
+            let lsize = ceil_log2(nhsize);
+            if lsize as u32 > MAXHBITS || (1u32 << lsize) > MAXHSIZE {
+                return Err(LuaError::runtime(format_args!("table overflow")));
+            }
+            let actual_size = 1u32 << lsize;
+            (alloc_node_slice(lsize as u8), lsize as u8, actual_size)
         };
 
         if new_asize < old_asize {
@@ -1681,11 +1794,7 @@ impl LuaTable {
         array_size: u32,
         hash_size: u32,
     ) -> Result<usize, LuaError> {
-        let array = if array_size == 0 {
-            Box::default()
-        } else {
-            vec![LuaValue::Nil; array_size as usize].into_boxed_slice()
-        };
+        let array = alloc_array_slice(array_size as usize);
         let (node, lsizenode, lastfree) = if hash_size == 0 {
             (Box::default(), 0u8, NO_LASTFREE)
         } else {
@@ -1694,8 +1803,7 @@ impl LuaTable {
                 return Err(LuaError::runtime(format_args!("table overflow")));
             }
             let actual_size = 1u32 << lsize;
-            let nodes: Vec<TableNode> = (0..actual_size).map(|_| TableNode::empty()).collect();
-            (nodes.into_boxed_slice(), lsize as u8, actual_size)
+            (alloc_node_slice(lsize as u8), lsize as u8, actual_size)
         };
         let extra_bytes = array.len() * std::mem::size_of::<LuaValue>()
             + node.len() * std::mem::size_of::<TableNode>();

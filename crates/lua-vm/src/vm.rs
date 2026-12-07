@@ -3078,30 +3078,18 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        if let LuaValue::Table(tbl) = *reg_ref(base_ptr, b) {
-                            let v = match reg_ref(base_ptr, c) {
-                                LuaValue::Int(n) => tbl.get_int(*n),
-                                LuaValue::Str(s) if s.is_short() => tbl.get_short_str(s),
-                                other => tbl.get(other),
-                            };
-                            if !matches!(v, LuaValue::Nil) || !tbl.has_metatable() {
-                                *reg_mut(base_ptr, a) = v;
-                            } else {
-                                let rb_v = reg_ref(base_ptr, b).load();
-                                let rc_v = reg_ref(base_ptr, c).load();
-                                let pc_idx = pc_to_idx(pc, code_base!());
-                                finish_get_slow(
-                                    state,
-                                    ci,
-                                    pc_idx,
-                                    rb_v,
-                                    rc_v,
-                                    base + a,
-                                    Some(base + b),
-                                )?;
-                                reload_base!();
-                            }
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Int(n)) =
+                            (*reg_ref(base_ptr, b), *reg_ref(base_ptr, c))
+                        {
+                            tbl.try_get_int_into(n, reg_mut(base_ptr, a))
                         } else {
+                            get_table_non_int(
+                                reg_ref(base_ptr, b),
+                                reg_ref(base_ptr, c),
+                                reg_mut(base_ptr, a),
+                            )
+                        };
+                        if !hit {
                             let rb_v = reg_ref(base_ptr, b).load();
                             let rc_v = reg_ref(base_ptr, c).load();
                             let pc_idx = pc_to_idx(pc, code_base!());
@@ -3777,12 +3765,20 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        if let (Some(n1), Some(n2)) = (
-                            number_value_ref(reg_ref(base_ptr, b)),
-                            number_value_ref(reg_ref(base_ptr, c)),
-                        ) {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 / n2);
+                        match (reg_ref(base_ptr, b), reg_ref(base_ptr, c)) {
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 / *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (v1, v2) => {
+                                if let (Some(n1), Some(n2)) =
+                                    (number_value_ref(v1), number_value_ref(v2))
+                                {
+                                    pc = pc.wrapping_add(1);
+                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 / n2);
+                                }
+                            }
                         }
                     }
                     raw_op::IDIV => {
@@ -4436,6 +4432,16 @@ fn execute_inner<const HOOKED: bool>(
                     }
                     // ── OP_TAILCALL ────────────────────────────────────────────
                     raw_op::TAILCALL => {
+                        if !HOOKED && !i.test_k() && i.arg_c() == 0 {
+                            if let Some(callee_cl) =
+                                tailcall_lua_fast(state, ci, base, i.arg_a(), i.arg_b(), mode_bit)
+                            {
+                                cl = callee_cl;
+                                pc = code_base!();
+                                k_ptr = cl.proto.k.as_ptr();
+                                continue 'dispatch;
+                            }
+                        }
                         let pc_idx = pc_to_idx(pc, code_base!());
                         if exec_tailcall(state, ci, base, i, pc_idx)? {
                             if !HOOKED && state.hookmask != 0 {
@@ -5301,6 +5307,66 @@ fn execute_inner<const HOOKED: bool>(
 }
 
 // ─── Local opcode dispatch helpers ───────────────────────────────────────────
+
+#[inline(never)]
+fn get_table_non_int(tbl_v: &LuaValue, key_v: &LuaValue, dst: &mut LuaValue) -> bool {
+    if let LuaValue::Table(tbl) = *tbl_v {
+        match key_v {
+            LuaValue::Str(s) => tbl.try_get_short_str_into(s, dst),
+            other => {
+                let v = tbl.get(other);
+                if !matches!(v, LuaValue::Nil) || !tbl.has_metatable() {
+                    *dst = v;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    } else {
+        false
+    }
+}
+
+#[inline(never)]
+fn tailcall_lua_fast(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    base: StackIdx,
+    a: i32,
+    b: i32,
+    mode_bit: u8,
+) -> Option<GcRef<lua_types::closure::LuaLClosure>> {
+    if b == 0 || state.gc_check_needed {
+        return None;
+    }
+    let src_start = (base + a).0 as usize;
+    let LuaValue::Function(lua_types::closure::LuaClosure::Lua(callee_cl)) =
+        state.stack[src_start].val
+    else {
+        return None;
+    };
+    let fsize = callee_cl.proto.maxstacksize as usize;
+    let narg = b - 1;
+    if callee_cl.proto.is_vararg
+        || !callee_cl.proto.is_verified_for(mode_bit)
+        || narg < callee_cl.proto.numparams as i32
+        || (base.0 as usize) + fsize > state.stack.len()
+    {
+        return None;
+    }
+    let dst_start = (base.0 - 1) as usize;
+    for k in 0..(b as usize) {
+        let v = state.stack[src_start + k].val.load();
+        state.stack[dst_start + k].val = v;
+    }
+    state.set_top_idx(base + narg);
+    let frame = &mut state.call_info[ci.as_usize()];
+    frame.top = base + (fsize as i32);
+    frame.set_saved_pc(0);
+    state.note_lua_tailcall(ci);
+    Some(callee_cl)
+}
 
 #[cold]
 #[inline(never)]

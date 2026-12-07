@@ -187,12 +187,11 @@ fn parser_hook(
         firstchar,
     )?;
     let nupvals = proto.upvalues.len();
-    let mut upvals = Vec::with_capacity(nupvals);
-    for _ in 0..nupvals {
-        upvals.push(Cell::new(GcRef::new(UpVal::closed(LuaValue::Nil))));
-    }
+    let upvals = lua_types::closure::UpvalSlots::from_fn(nupvals, |_| {
+        GcRef::new(UpVal::closed(LuaValue::Nil))
+    });
     Ok(GcRef::new(LuaLClosure {
         proto: GcRef::new(*proto),
-        upvals: upvals.into_boxed_slice(),
+        upvals,
     }))
 }

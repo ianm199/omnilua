@@ -1469,8 +1469,8 @@ fn get_upval_name(
         _ => return None,
     };
     let current_thread = state.cached_thread_id;
-    for (i, upval_slot) in lua_cl.upvals.iter().enumerate() {
-        let upval = upval_slot.get();
+    for i in 0..lua_cl.upvals.len() {
+        let upval = lua_cl.upvals.get(i);
         if let Some((thread_id, idx)) = upval.try_open_payload() {
             if thread_id == current_thread && idx == val_idx {
                 *name = upval_name(&proto, i).to_vec();

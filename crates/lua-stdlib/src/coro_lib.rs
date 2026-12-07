@@ -288,12 +288,22 @@ fn aux_status(state: &mut LuaState, co: &GcRef<lua_types::value::LuaThread>) -> 
 /// further up the call stack. Load-bearing: do not collapse the snapshot /
 /// flush handshake — it is what keeps cross-thread upvalues coherent and
 /// rooted across the resume.
-fn aux_resume(state: &mut LuaState, co: GcRef<lua_types::value::LuaThread>, narg: i32) -> i32 {
+/// Core resume driver shared by `coroutine.resume` and `coroutine.wrap`.
+///
+/// When `prepend_true` is set and the resume succeeds (`Ok` or `Yield`),
+/// pushes `LuaValue::Bool(true)` before the yielded/returned values so
+/// `coroutine.resume` avoids a post-copy stack rotation.
+fn aux_resume(
+    state: &mut LuaState,
+    co: GcRef<lua_types::value::LuaThread>,
+    narg: i32,
+    prepend_true: bool,
+) -> i32 {
     let co_id = co.id;
-    let entry_rc = {
+    let (entry_rc, parent_thread_id) = {
         let g = state.global();
         match g.threads.get(&co_id) {
-            Some(e) => e.state.clone(),
+            Some(e) => (e.state.clone(), g.current_thread_id),
             None => {
                 let is_main = co_id == g.main_thread_id;
                 drop(g);
@@ -307,145 +317,183 @@ fn aux_resume(state: &mut LuaState, co: GcRef<lua_types::value::LuaThread>, narg
             }
         }
     };
-    let parent_thread_id = state.global().current_thread_id;
     let top_before = state.get_top();
     if top_before < narg {
         push_lit_or_nil(state, b"not enough arguments to resume");
         return -1;
     }
-    let first_arg_idx = top_before - narg + 1;
-    let mut args = pop_resume_value_buf(state);
-    args.extend((first_arg_idx..=top_before).map(|i| state.value_at(i)));
-    lua_vm::api::set_top(state, (top_before - narg) as i32).ok();
 
-    let mut parent_open_upval_slots = pop_resume_slot_buf(state);
-    parent_open_upval_slots
-        .extend(state.openupval.iter().filter_map(|uv| uv.try_open_payload()));
-    {
+    let mut co_state = match entry_rc.try_borrow_mut() {
+        Ok(b) => b,
+        Err(_) => {
+            let msg = non_suspended_resume_message(state);
+            push_lit_or_nil(state, msg);
+            return -1;
+        }
+    };
+    if co_state.check_stack(narg + 1).is_err() {
+        drop(co_state);
+        push_lit_or_nil(state, b"too many arguments to resume");
+        return -1;
+    }
+
+    // Move arguments directly from parent stack to coroutine stack.
+    let arg_end = state.top.0 as usize;
+    let arg_start = arg_end - narg as usize;
+    for k in arg_start..arg_end {
+        let v = state.stack[k].val.load();
+        co_state.push(v);
+    }
+    state.top = lua_vm::state::StackIdx(arg_start as u32);
+
+    let has_open_upvals = !state.openupval.is_empty();
+    let parent_open_upval_slots = if has_open_upvals {
+        let mut slots = pop_resume_slot_buf(state);
+        slots.extend(state.openupval.iter().filter_map(|uv| uv.try_open_payload()));
         let mut g = state.global_mut();
-        for (tid, idx) in &parent_open_upval_slots {
+        for (tid, idx) in &slots {
             let val = state.get_at(*idx);
             g.cross_thread_upvals.insert((*tid, *idx), val);
         }
-    }
-
-    push_parent_gc_snapshot(state);
-
-    let (status, results_or_err): (LuaStatus, Vec<LuaValue>) = {
-        let mut co_state = match entry_rc.try_borrow_mut() {
-            Ok(b) => b,
-            Err(_) => {
-                pop_parent_gc_snapshot(state);
-                let mut g = state.global_mut();
-                for (tid, idx) in &parent_open_upval_slots {
-                    g.cross_thread_upvals.remove(&(*tid, *idx));
-                }
-                drop(g);
-                return_resume_slot_buf(state, parent_open_upval_slots);
-                return_resume_value_buf(state, args);
-                let msg = non_suspended_resume_message(state);
-                push_lit_or_nil(state, msg);
-                return -1;
-            }
-        };
-        if co_state.check_stack(narg + 1).is_err() {
-            drop(co_state);
-            pop_parent_gc_snapshot(state);
-            let mut g = state.global_mut();
-            for (tid, idx) in &parent_open_upval_slots {
-                g.cross_thread_upvals.remove(&(*tid, *idx));
-            }
-            drop(g);
-            return_resume_slot_buf(state, parent_open_upval_slots);
-            return_resume_value_buf(state, args);
-            push_lit_or_nil(state, b"too many arguments to resume");
-            return -1;
-        }
-        for v in args.drain(..) {
-            co_state.push(v);
-        }
-        return_resume_value_buf(state, args);
-        co_state.global_mut().current_thread_id = co_id;
-        let mut nres: i32 = 0;
-        ensure_chaining_panic_hook();
-        let resume_result = {
-            let _suppress = SuppressGuard::new();
-            catch_unwind(AssertUnwindSafe(|| {
-                lua_vm::do_::lua_resume(&mut *co_state, Some(state), narg, &mut nres)
-            }))
-        };
-        co_state.global_mut().current_thread_id = parent_thread_id;
-        let status = match resume_result {
-            Ok(status) => status,
-            Err(payload) => {
-                if let Some(close) = payload.downcast_ref::<LuaThreadClose>() {
-                    close.0
-                } else {
-                    resume_unwind(payload);
-                }
-            }
-        };
-        let co_top = co_state.top_idx().0 as i32;
-        let ci_func = co_state.current_call_info().func.0 as i32;
-        let count = if status == LuaStatus::Ok || status == LuaStatus::Yield {
-            nres
-        } else {
-            1
-        };
-        let start = co_top - count;
-        let mut vals = pop_resume_value_buf(state);
-        vals.extend((start..co_top).map(|i| co_state.get_at(lua_vm::state::StackIdx(i as u32))));
-        let new_co_top = if status == LuaStatus::Ok || status == LuaStatus::Yield {
-            (co_top - count).max(ci_func + 1)
-        } else {
-            co_top - count
-        };
-        co_state.set_top(lua_vm::state::StackIdx(new_co_top.max(0) as u32));
-        (status, vals)
+        Some(slots)
+    } else {
+        None
     };
 
-    // Pop the parent stack snapshot — the coroutine has yielded or returned.
-    pop_parent_gc_snapshot(state);
-
+    // Snapshot parent stack/upvals for GC rooting and switch current_thread_id
+    // in a single GlobalState borrow.
     {
-        let mut flush = pop_resume_flush_buf(state);
+        let top = (state.top.0 as usize).min(state.stack.len());
         let mut g = state.global_mut();
-        for (tid, idx) in &parent_open_upval_slots {
-            if let Some(v) = g.cross_thread_upvals.remove(&(*tid, *idx)) {
-                flush.push((*idx, v));
-            }
+        let mut stack_snapshot = g.snapshot_stack_pool.pop().unwrap_or_default();
+        stack_snapshot.extend(state.stack[..top].iter().map(|sv| sv.val));
+        g.suspended_parent_stacks.push(stack_snapshot);
+        if has_open_upvals {
+            let mut upval_snapshot = g.snapshot_upval_pool.pop().unwrap_or_default();
+            upval_snapshot.extend(state.openupval.iter().cloned());
+            g.suspended_parent_open_upvals.push(upval_snapshot);
         }
-        drop(g);
-        for (idx, v) in flush.drain(..) {
-            state.set_at(idx, v);
-        }
-        return_resume_flush_buf(state, flush);
+        g.current_thread_id = co_id;
     }
-    return_resume_slot_buf(state, parent_open_upval_slots);
 
-    let mut results_or_err = results_or_err;
-    match status {
-        LuaStatus::Ok | LuaStatus::Yield => {
-            if state.check_stack(results_or_err.len() as i32 + 1).is_err() {
-                return_resume_value_buf(state, results_or_err);
-                push_lit_or_nil(state, b"too many results to resume");
-                return -1;
+    let mut nres: i32 = 0;
+    ensure_chaining_panic_hook();
+    let resume_result = {
+        let _suppress = SuppressGuard::new();
+        catch_unwind(AssertUnwindSafe(|| {
+            lua_vm::do_::lua_resume(&mut *co_state, Some(state), narg, &mut nres)
+        }))
+    };
+
+    let status = match resume_result {
+        Ok(status) => status,
+        Err(payload) => {
+            // Restore global thread id and parent GC snapshot before unwinding.
+            {
+                let mut g = state.global_mut();
+                g.current_thread_id = parent_thread_id;
+                if has_open_upvals {
+                    if let Some(mut v) = g.suspended_parent_open_upvals.pop() {
+                        v.clear();
+                        g.snapshot_upval_pool.push(v);
+                    }
+                }
+                if let Some(mut v) = g.suspended_parent_stacks.pop() {
+                    v.clear();
+                    g.snapshot_stack_pool.push(v);
+                }
             }
-            let n = results_or_err.len();
-            for v in results_or_err.drain(..) {
-                state.push(v);
+            if let Some(close) = payload.downcast_ref::<LuaThreadClose>() {
+                close.0
+            } else {
+                drop(co_state);
+                if let Some(slots) = parent_open_upval_slots {
+                    flush_parent_open_upvals(state, slots);
+                }
+                resume_unwind(payload);
             }
-            return_resume_value_buf(state, results_or_err);
-            n as i32
         }
-        _ => {
-            for v in results_or_err.drain(..) {
-                state.push(v);
+    };
+
+    let is_ok = status == LuaStatus::Ok || status == LuaStatus::Yield;
+    let co_top = co_state.top.0 as i32;
+    let ci_func = co_state.call_info[co_state.ci.as_usize()].func.0 as i32;
+    let count = if is_ok { nres } else { 1 };
+    let start = (co_top - count) as usize;
+    let end = co_top as usize;
+
+    // Pop parent GC snapshot and restore current_thread_id in one borrow.
+    // (Skip if the LuaThreadClose arm above already popped it.)
+    {
+        let mut g = state.global_mut();
+        if g.current_thread_id == co_id {
+            g.current_thread_id = parent_thread_id;
+            if has_open_upvals {
+                if let Some(mut v) = g.suspended_parent_open_upvals.pop() {
+                    v.clear();
+                    g.snapshot_upval_pool.push(v);
+                }
             }
-            return_resume_value_buf(state, results_or_err);
-            -1
+            if let Some(mut v) = g.suspended_parent_stacks.pop() {
+                v.clear();
+                g.snapshot_stack_pool.push(v);
+            }
         }
     }
+
+    if let Some(slots) = parent_open_upval_slots {
+        flush_parent_open_upvals(state, slots);
+    }
+
+    if is_ok {
+        let extra = if prepend_true { 2 } else { 1 };
+        if state.check_stack(count + extra).is_err() {
+            let new_co_top = (co_top - count).max(ci_func + 1).max(0) as u32;
+            co_state.top = lua_vm::state::StackIdx(new_co_top);
+            drop(co_state);
+            push_lit_or_nil(state, b"too many results to resume");
+            return -1;
+        }
+        if prepend_true {
+            state.push(LuaValue::Bool(true));
+        }
+        for k in start..end {
+            let v = co_state.stack[k].val.load();
+            state.push(v);
+        }
+        let new_co_top = (co_top - count).max(ci_func + 1).max(0) as u32;
+        co_state.top = lua_vm::state::StackIdx(new_co_top);
+        count
+    } else {
+        for k in start..end {
+            let v = co_state.stack[k].val.load();
+            state.push(v);
+        }
+        let new_co_top = (co_top - count).max(0) as u32;
+        co_state.top = lua_vm::state::StackIdx(new_co_top);
+        -1
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn flush_parent_open_upvals(
+    state: &mut LuaState,
+    slots: Vec<(u64, lua_vm::state::StackIdx)>,
+) {
+    let mut flush = pop_resume_flush_buf(state);
+    let mut g = state.global_mut();
+    for (tid, idx) in &slots {
+        if let Some(v) = g.cross_thread_upvals.remove(&(*tid, *idx)) {
+            flush.push((*idx, v));
+        }
+    }
+    drop(g);
+    for (idx, v) in flush.drain(..) {
+        state.set_at(idx, v);
+    }
+    return_resume_flush_buf(state, flush);
+    return_resume_slot_buf(state, slots);
 }
 
 fn push_parent_gc_snapshot(state: &mut LuaState) {
@@ -489,20 +537,6 @@ fn pop_resume_slot_buf(state: &mut LuaState) -> Vec<(u64, lua_vm::state::StackId
 fn return_resume_slot_buf(state: &mut LuaState, mut buf: Vec<(u64, lua_vm::state::StackIdx)>) {
     buf.clear();
     state.global_mut().resume_upval_slot_pool.push(buf);
-}
-
-/// Borrow an empty `LuaValue` buffer from the resume pool for an argument or
-/// result list, or a fresh one if the pool is empty (first use at this nesting
-/// depth). Park with [`return_resume_value_buf`] once the buffer is drained.
-fn pop_resume_value_buf(state: &mut LuaState) -> Vec<LuaValue> {
-    state.global_mut().resume_value_pool.pop().unwrap_or_default()
-}
-
-/// Park a (drained) `LuaValue` buffer back in the resume pool, clearing it so
-/// the pooled buffer is always empty and roots nothing.
-fn return_resume_value_buf(state: &mut LuaState, mut buf: Vec<LuaValue>) {
-    buf.clear();
-    state.global_mut().resume_value_pool.push(buf);
 }
 
 /// Borrow an empty cross-thread upvalue flush buffer from the resume pool, or a
@@ -656,7 +690,7 @@ fn push_lit_or_nil(state: &mut LuaState, bytes: &[u8]) {
 pub fn co_resume(state: &mut LuaState) -> Result<usize, LuaError> {
     let co = get_co(state)?;
     let narg = state.get_top() - 1;
-    let r = aux_resume(state, co, narg);
+    let r = aux_resume(state, co, narg, true);
     if r < 0 {
         if state.sandbox_aborting() {
             let top = state.get_top();
@@ -667,8 +701,6 @@ pub fn co_resume(state: &mut LuaState) -> Result<usize, LuaError> {
         state.insert(-2)?;
         Ok(2)
     } else {
-        state.push(LuaValue::Bool(true));
-        state.insert(-(r + 1))?;
         Ok((r + 1) as usize)
     }
 }
@@ -691,7 +723,7 @@ fn aux_wrap(state: &mut LuaState) -> Result<usize, LuaError> {
         }
     };
     let narg = state.get_top();
-    let r = aux_resume(state, co.clone(), narg);
+    let r = aux_resume(state, co.clone(), narg, false);
     if r < 0 {
         let top = state.get_top();
         let mut err_val = state.value_at(top);

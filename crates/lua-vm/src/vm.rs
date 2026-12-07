@@ -2037,7 +2037,7 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 state.stack[idx.0 as usize].val
                             }
                             Some(_) => state.upvalue_get(&cl, b),
-                            None => uv.closed_value(),
+                            None => uv.already_closed_value(),
                         };
                         state.stack[ra.0 as usize].val = v;
                     }
@@ -2058,7 +2058,7 @@ pub(crate) fn execute(state: &mut LuaState, mut ci: CallInfoIdx) -> Result<(), L
                                 }
                             }
                             None => {
-                                uv.set_closed_value(v);
+                                uv.set_already_closed_value(v);
                                 if v.is_collectable() {
                                     state.gc_barrier_upval(&uv, &v);
                                 }

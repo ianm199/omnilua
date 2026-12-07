@@ -23,7 +23,11 @@
 "lua-lex"    = 0
 "lua-parse"  = 0
 "lua-code"   = 0
-"lua-vm"     = 0
+"lua-vm"     = 5    # vm.rs verified-bytecode frame pointers (pc_read, k_read,
+                    #   reg_ref, reg_mut, reg_window4). Every LuaProto is
+                    #   statically verified once by verify.rs after being frozen
+                    #   in GcRef<LuaProto>, and base_ptr is re-derived after
+                    #   every call that takes &mut LuaState.
 "lua-stdlib" = 0
 "lua-rs-runtime" = 5 # Re-entrant embedding boundary + scope API.
                      # 1 block: dereferences the active LuaState pointer while

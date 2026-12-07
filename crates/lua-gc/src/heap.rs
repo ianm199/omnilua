@@ -440,6 +440,10 @@ impl<T: WeakEntry> WeakRegistry<T> {
 
     pub fn live_snapshot_by_kind(&mut self) -> WeakRegistrySnapshot<T::Strong> {
         let tracked_before = self.len();
+        if tracked_before == 0 {
+            self.last_stats = WeakRegistryStats::default();
+            return WeakRegistrySnapshot::default();
+        }
         let weak_values_capacity = self.weak_values.len();
         let ephemeron_capacity = self.ephemeron.len();
         let all_weak_capacity = self.all_weak.len();
@@ -766,6 +770,9 @@ const HDR_GRAY_LISTED: u8 = 4;
 /// by a heap" (bootstrap boxes die in `drop_all`, so a guard-less weak
 /// handle to one dangles after heap teardown), not "is it sweepable".
 const HDR_HEAP_OWNED: u8 = 16;
+const HDR_OLD_REVISIT_PENDING: u8 = 32;
+const HDR_NEXT_REVISIT: u8 = 64;
+const HDR_CYCLE_MARKED: u8 = 128;
 /// Set by sweep under `LUA_RS_GC_QUARANTINE=1` instead of freeing the box.
 /// Debug builds assert this bit is clear on every `Gc` dereference and on
 /// every `Marker::mark_box` visit, turning use-after-sweep into a
@@ -1154,71 +1161,6 @@ pub struct SweepStats {
     pub freed_bytes: usize,
 }
 
-impl SweepStats {
-    fn record_visit(&mut self, age: GcAge) {
-        self.visited += 1;
-        if age.is_old() {
-            self.visited_old += 1;
-        } else {
-            self.visited_young += 1;
-        }
-    }
-
-    fn record_free(&mut self, bytes: usize) {
-        self.freed += 1;
-        self.freed_bytes += bytes;
-    }
-
-    fn add(&mut self, other: Self) {
-        self.visited += other.visited;
-        self.visited_young += other.visited_young;
-        self.visited_old += other.visited_old;
-        self.revisit += other.revisit;
-        self.freed += other.freed;
-        self.freed_bytes += other.freed_bytes;
-    }
-}
-
-struct OldRevisitTracker {
-    old_revisit_ids: Vec<usize>,
-    processed_ids: Vec<usize>,
-}
-
-impl OldRevisitTracker {
-    fn new(old_revisit: &[NonNull<GcBox<dyn Trace>>]) -> Option<Self> {
-        if old_revisit.is_empty() {
-            return None;
-        }
-        let mut old_revisit_ids: Vec<usize> = old_revisit
-            .iter()
-            .map(|ptr| ptr.as_ptr() as *const () as usize)
-            .collect();
-        old_revisit_ids.sort_unstable();
-        old_revisit_ids.dedup();
-        Some(Self {
-            old_revisit_ids,
-            processed_ids: Vec::new(),
-        })
-    }
-
-    #[inline(always)]
-    fn record_processed(&mut self, id: usize) {
-        if self.old_revisit_ids.binary_search(&id).is_ok() {
-            self.processed_ids.push(id);
-        }
-    }
-
-    fn finish(&mut self) {
-        self.processed_ids.sort_unstable();
-        self.processed_ids.dedup();
-    }
-
-    #[inline(always)]
-    fn was_processed(&self, id: usize) -> bool {
-        self.processed_ids.binary_search(&id).is_ok()
-    }
-}
-
 /// Diagnostic counts for the allgc list split by generational cursors.
 #[derive(Copy, Clone, Default, Debug, PartialEq, Eq)]
 pub struct AllGcCohortStats {
@@ -1232,11 +1174,13 @@ pub struct AllGcCohortStats {
 enum MarkerMode {
     Full,
     Minor,
+    MarkOnly,
 }
 
 /// Holds the gray queue during a mark phase. Passed to `Trace::trace`.
 pub struct Marker {
     gray_queue: Vec<NonNull<GcBox<dyn Trace>>>,
+    cycle_marked: Vec<NonNull<GcBox<dyn Trace>>>,
     visited: IdentityHashSet,
     stats: MarkerStats,
     mode: MarkerMode,
@@ -1244,10 +1188,15 @@ pub struct Marker {
 
 impl Marker {
     fn new_with_capacity(mode: MarkerMode, capacity: usize) -> Self {
+        let visited_cap = match mode {
+            MarkerMode::MarkOnly => capacity,
+            MarkerMode::Full | MarkerMode::Minor => 0,
+        };
         Self {
             gray_queue: Vec::with_capacity(256),
+            cycle_marked: Vec::with_capacity(128),
             visited: IdentityHashSet::with_capacity_and_hasher(
-                capacity,
+                visited_cap,
                 IdentityBuildHasher::default(),
             ),
             stats: MarkerStats::default(),
@@ -1257,7 +1206,7 @@ impl Marker {
 
     fn should_trace_age(&self, age: GcAge) -> bool {
         match self.mode {
-            MarkerMode::Full => true,
+            MarkerMode::Full | MarkerMode::MarkOnly => true,
             MarkerMode::Minor => !matches!(age, GcAge::Old),
         }
     }
@@ -1265,15 +1214,13 @@ impl Marker {
     /// Mark a `Gc<T>` as gray (reachable, but its outgoing edges not yet
     /// traced). Called by `Trace::trace` implementations.
     ///
-    /// Per-cycle dedup uses `visited` (a HashSet of box identities) rather
-    /// than the color flag. Color-based dedup would silently skip
-    /// `new_uncollected` boxes left Black by the previous cycle — those
-    /// allocations are NOT on a heap owner list, so the start-of-mark
-    /// "reset heap-owned objects to White" loop does not reach them, and a Black
-    /// uncollected box would be skipped without re-tracing its children
-    /// (causing reachable allgc descendants to be swept). The visited set
-    /// is rebuilt every `full_collect` (Marker::new), so this dedup is
-    /// always per-cycle.
+    /// Deduplication uses per-object header bits in `Full` and `Minor` modes:
+    /// - Collected objects in `Full` mode and young collected objects in
+    ///   `Minor` mode deduplicate via `color.is_white()`.
+    /// - Old collected objects in `Minor` mode and uncollected/detached boxes
+    ///   deduplicate via `HDR_CYCLE_MARKED`, cleared in `recycle_marker`.
+    /// Only `MarkOnly` snapshots use the `visited` hash set.
+    #[inline]
     pub fn mark<T: Trace + 'static>(&mut self, gc: Gc<T>) {
         let ptr: NonNull<GcBox<dyn Trace>> = gc.ptr;
         self.mark_box(ptr, gc.header(), gc.identity());
@@ -1286,7 +1233,46 @@ impl Marker {
              traced a stale GcRef (caught by LUA_RS_GC_QUARANTINE; bug-B class: \
              garbage slot fed into the marker)"
         );
-        if self.visited.insert(id) {
+        match self.mode {
+            MarkerMode::Full => {
+                if header.collected() {
+                    if header.color.get().is_white() {
+                        header.color.set(Color::Gray);
+                        let age = header.age.get();
+                        self.stats.marked += 1;
+                        if age.is_old() {
+                            self.stats.marked_old += 1;
+                        } else {
+                            self.stats.marked_young += 1;
+                        }
+                        self.gray_queue.push(ptr);
+                    }
+                    return;
+                }
+            }
+            MarkerMode::Minor => {
+                if header.collected() {
+                    let age = header.age.get();
+                    if !age.is_old() {
+                        if header.color.get().is_white() {
+                            header.color.set(Color::Gray);
+                            self.stats.marked += 1;
+                            self.stats.marked_young += 1;
+                            self.gray_queue.push(ptr);
+                        }
+                        return;
+                    }
+                }
+            }
+            MarkerMode::MarkOnly => {
+                self.mark_box_visited_set(ptr, header, id);
+                return;
+            }
+        }
+        let f = header.flags.get();
+        if (f & HDR_CYCLE_MARKED) == 0 {
+            header.flags.set(f | HDR_CYCLE_MARKED);
+            self.cycle_marked.push(ptr);
             let age = header.age.get();
             self.stats.marked += 1;
             if age.is_old() {
@@ -1301,26 +1287,72 @@ impl Marker {
         }
     }
 
-    /// True iff `id` was reached during the mark phase. Used by the
-    /// post-mark hook (`Heap::full_collect_with_post_mark`) to decide whether
-    /// a weak-table entry's target is still strongly reachable. Read-only —
-    /// callers cannot add entries.
+    #[cold]
+    fn mark_box_visited_set(
+        &mut self,
+        ptr: NonNull<GcBox<dyn Trace>>,
+        header: &GcHeader,
+        id: usize,
+    ) {
+        if self.visited.insert(id) {
+            let age = header.age.get();
+            self.stats.marked += 1;
+            if age.is_old() {
+                self.stats.marked_old += 1;
+            } else {
+                self.stats.marked_young += 1;
+            }
+            if self.should_trace_age(age) {
+                self.gray_queue.push(ptr);
+            }
+        }
+    }
+
+    /// True iff `id` was recorded in the `MarkOnly` `visited` set. For normal
+    /// `Full` or `Minor` cycles, use [`Self::is_marked`] or
+    /// [`Self::is_marked_or_old`].
     pub fn is_visited(&self, id: usize) -> bool {
         self.visited.contains(&id)
     }
 
+    /// True iff `gc` was reached during this mark phase.
+    #[inline]
+    pub fn is_marked<T: Trace + 'static>(&self, gc: Gc<T>) -> bool {
+        let header = gc.header();
+        match self.mode {
+            MarkerMode::Full => {
+                if header.collected() {
+                    !header.color.get().is_white()
+                } else {
+                    header.flag(HDR_CYCLE_MARKED)
+                }
+            }
+            MarkerMode::Minor => {
+                if header.collected() && !header.age.get().is_old() {
+                    !header.color.get().is_white()
+                } else {
+                    header.flag(HDR_CYCLE_MARKED)
+                }
+            }
+            MarkerMode::MarkOnly => self.visited.contains(&gc.identity()),
+        }
+    }
+
     /// True when the object was marked in this cycle, or when a minor cycle
     /// deliberately skipped an old object that the young sweep will not free.
+    #[inline]
     pub fn is_marked_or_old<T: Trace + 'static>(&self, gc: Gc<T>) -> bool {
-        self.is_visited(gc.identity())
-            || (matches!(self.mode, MarkerMode::Minor) && gc.age().is_old())
+        if matches!(self.mode, MarkerMode::Minor) && gc.age().is_old() {
+            return true;
+        }
+        self.is_marked(gc)
     }
 
     /// Number of objects marked so far. Used by the post-mark hook's
     /// ephemeron-convergence fixed-point loop to detect when an iteration
     /// added no new reachable objects and the loop can terminate.
     pub fn visited_count(&self) -> usize {
-        self.visited.len()
+        self.stats.marked
     }
 
     /// Return diagnostic counters for the current mark phase.
@@ -1346,7 +1378,9 @@ impl Marker {
                 } else {
                     self.stats.traced_young += 1;
                 }
-                bx.header.color.set(Color::Black);
+                if !matches!(self.mode, MarkerMode::MarkOnly) {
+                    bx.header.color.set(Color::Black);
+                }
                 bx.value.trace(self);
             }
         }
@@ -1489,10 +1523,18 @@ pub struct Heap {
     objects: Cell<usize>,
     /// White bit used for new allocations and for survivors after a sweep.
     current_white: Cell<Color>,
+    /// True when some collected objects may carry `Black`/`Gray` colors
+    /// (e.g. after generational promotion or minor collections), so the next
+    /// full cycle must reset headers to `dead_white` instead of relying on
+    /// the two-white flip alone.
+    colors_dirty: Cell<bool>,
     /// Heap-owned allocation tokens keyed by box address. Weak handles store
     /// these tokens so address reuse after sweep cannot resurrect a stale weak
     /// target.
     allocation_tokens: RefCell<IdentityHashMap<usize>>,
+    /// Number of active entries in `allocation_tokens`, so sweep skips the
+    /// `RefCell` borrow and hash lookup when no weak handles are live.
+    allocation_token_count: Cell<usize>,
     /// Next non-zero token for a collected allocation.
     next_allocation_token: Cell<usize>,
     /// Threshold above which `step` triggers a collection.
@@ -1598,7 +1640,13 @@ pub struct Heap {
     /// without pooling, binarytrees churned 396 such buffers for 249 MB of
     /// allocator traffic (dhat, 2026-06-10). One buffer pair is kept and
     /// reused across cycles; capacity follows the heap's high-water mark.
-    marker_pool: RefCell<Option<(Vec<NonNull<GcBox<dyn Trace>>>, IdentityHashSet)>>,
+    marker_pool: RefCell<
+        Option<(
+            Vec<NonNull<GcBox<dyn Trace>>>,
+            Vec<NonNull<GcBox<dyn Trace>>>,
+            IdentityHashSet,
+        )>,
+    >,
     /// Sweep cursor. Points at the `Cell` whose `Option<NonNull>` is the
     /// "current" link being inspected during the sweep phase. Encoded as a
     /// raw pointer because the cell lives inside a `GcHeader` (Cell, not Cell<Cell>).
@@ -1656,7 +1704,9 @@ impl Heap {
             bytes: Cell::new(0),
             objects: Cell::new(0),
             current_white: Cell::new(Color::White0),
+            colors_dirty: Cell::new(false),
             allocation_tokens: RefCell::new(IdentityHashMap::default()),
+            allocation_token_count: Cell::new(0),
             next_allocation_token: Cell::new(1),
             threshold: Cell::new(64 * 1024), // initial threshold: 64 KB
             stress,
@@ -2006,7 +2056,7 @@ impl Heap {
         }
     }
 
-    fn clear_generation_cursors(&self) {
+    pub fn clear_generation_cursors(&self) {
         self.survival.set(None);
         self.old1.set(None);
         self.reallyold.set(None);
@@ -2212,26 +2262,30 @@ impl Heap {
         grayagain.clear();
     }
 
-    /// Drain the grayagain set to an owned `Vec`, clearing each entry's flag.
-    /// Flags are cleared *after* the `borrow_mut` is released so no owner
-    /// borrow is ever held across the header writes. `sweep_young` feeds the
-    /// returned `Vec` to `OldRevisitTracker` unchanged.
-    fn take_grayagain(&self) -> Vec<NonNull<GcBox<dyn Trace>>> {
+    /// Drain the grayagain set to an owned `Vec`, clearing `HDR_GRAY_LISTED`
+    /// and setting `HDR_OLD_REVISIT_PENDING` so `sweep_young` can track which
+    /// entries were already visited during the list sweep without a hash set
+    /// or binary search.
+    fn take_grayagain_for_sweep(&self) -> Vec<NonNull<GcBox<dyn Trace>>> {
         let objects = std::mem::take(&mut *self.grayagain.borrow_mut());
         for &ptr in &objects {
-            self.header_from_ptr(ptr).set_gray_listed(false);
+            let header = self.header_from_ptr(ptr);
+            let f = header.flags.get();
+            header
+                .flags
+                .set((f & !HDR_GRAY_LISTED) | HDR_OLD_REVISIT_PENDING);
         }
         objects
     }
 
-    /// Replace the grayagain set with `objects`: clear the current entries'
-    /// flags, then install `objects` as the new buffer and set their flags.
-    /// `objects` is already dedup'd by its producer (`next_revisit_seen` in
-    /// `sweep_young`), so no membership check is needed here.
-    fn replace_grayagain(&self, objects: Vec<NonNull<GcBox<dyn Trace>>>) {
+    /// Replace the grayagain set with `objects`, swapping `HDR_NEXT_REVISIT`
+    /// to `HDR_GRAY_LISTED`.
+    fn install_next_grayagain(&self, objects: Vec<NonNull<GcBox<dyn Trace>>>) {
         self.clear_grayagain();
         for &ptr in &objects {
-            self.header_from_ptr(ptr).set_gray_listed(true);
+            let header = self.header_from_ptr(ptr);
+            let f = header.flags.get();
+            header.flags.set((f & !HDR_NEXT_REVISIT) | HDR_GRAY_LISTED);
         }
         *self.grayagain.borrow_mut() = objects;
     }
@@ -2325,7 +2379,20 @@ impl Heap {
         }
         let token = self.next_token();
         tokens.insert(identity, token);
+        self.allocation_token_count
+            .set(self.allocation_token_count.get() + 1);
         token
+    }
+
+    #[inline(always)]
+    fn remove_allocation_token(&self, identity: usize) {
+        let count = self.allocation_token_count.get();
+        if count == 0 {
+            return;
+        }
+        if self.allocation_tokens.borrow_mut().remove(&identity).is_some() {
+            self.allocation_token_count.set(count - 1);
+        }
     }
 
     /// Return true when `identity` still names the same heap allocation.
@@ -2369,7 +2436,19 @@ impl Heap {
             if let Some(m) = m_opt.as_mut() {
                 let ptr: NonNull<GcBox<dyn Trace>> = child.ptr;
                 m.gray_queue.push(ptr);
-                m.visited.insert(child.identity());
+                m.stats.marked += 1;
+                if child.header().age.get().is_old() {
+                    m.stats.marked_old += 1;
+                } else {
+                    m.stats.marked_young += 1;
+                }
+                if !child.header().collected() {
+                    let f = child.header().flags.get();
+                    if (f & HDR_CYCLE_MARKED) == 0 {
+                        child.header().flags.set(f | HDR_CYCLE_MARKED);
+                        m.cycle_marked.push(ptr);
+                    }
+                }
             }
         }
     }
@@ -2395,7 +2474,13 @@ impl Heap {
             if let Some(m) = m_opt.as_mut() {
                 let ptr: NonNull<GcBox<dyn Trace>> = parent.ptr;
                 m.gray_queue.push(ptr);
-                m.visited.insert(parent.identity());
+                if !parent.header().collected() {
+                    let f = parent.header().flags.get();
+                    if (f & HDR_CYCLE_MARKED) == 0 {
+                        parent.header().flags.set(f | HDR_CYCLE_MARKED);
+                        m.cycle_marked.push(ptr);
+                    }
+                }
             }
         }
     }
@@ -2471,7 +2556,7 @@ impl Heap {
         if self.collection_inert() {
             return;
         }
-        let mut marker = self.marker_from_pool(MarkerMode::Full);
+        let mut marker = self.marker_from_pool(MarkerMode::MarkOnly);
         roots.trace(&mut marker);
         marker.drain_gray_queue();
         post_mark(&mut marker);
@@ -2487,6 +2572,7 @@ impl Heap {
             header.age.set(GcAge::Old);
             header.color.set(Color::Black);
         });
+        self.colors_dirty.set(true);
         self.set_all_cursors_to_head();
     }
 
@@ -2498,6 +2584,7 @@ impl Heap {
             header.age.set(GcAge::New);
             header.color.set(current_white);
         });
+        self.colors_dirty.set(false);
         self.clear_generation_cursors();
     }
 
@@ -2535,6 +2622,7 @@ impl Heap {
 
         self.state.set(GcState::SweepAllGc);
         self.sweep_young();
+        self.colors_dirty.set(true);
         self.recycle_marker_cell();
         self.sweep_prev_next.set(None);
         self.state.set(GcState::Pause);
@@ -2763,8 +2851,9 @@ impl Heap {
     /// set). Pair with [`Heap::recycle_marker`] when the mark phase ends.
     fn marker_from_pool(&self, mode: MarkerMode) -> Marker {
         match self.marker_pool.borrow_mut().take() {
-            Some((gray_queue, visited)) => Marker {
+            Some((gray_queue, cycle_marked, visited)) => Marker {
                 gray_queue,
+                cycle_marked,
                 visited,
                 stats: MarkerStats::default(),
                 mode,
@@ -2776,12 +2865,21 @@ impl Heap {
     fn recycle_marker(&self, marker: Marker) {
         let Marker {
             mut gray_queue,
+            mut cycle_marked,
             mut visited,
             ..
         } = marker;
+        for &ptr in &cycle_marked {
+            let header = self.header_from_ptr(ptr);
+            let f = header.flags.get();
+            header.flags.set(f & !HDR_CYCLE_MARKED);
+        }
+        cycle_marked.clear();
         gray_queue.clear();
-        visited.clear();
-        *self.marker_pool.borrow_mut() = Some((gray_queue, visited));
+        if !visited.is_empty() {
+            visited.clear();
+        }
+        *self.marker_pool.borrow_mut() = Some((gray_queue, cycle_marked, visited));
     }
 
     fn recycle_marker_cell(&self) {
@@ -2792,10 +2890,13 @@ impl Heap {
 
     fn start_cycle(&self, roots: &dyn Trace) {
         self.flip_current_white();
-        let dead_white = self.other_white();
-        self.for_each_header(|header| {
-            header.color.set(dead_white);
-        });
+        if self.colors_dirty.get() {
+            let dead_white = self.other_white();
+            self.for_each_header(|header| {
+                header.color.set(dead_white);
+            });
+            self.colors_dirty.set(false);
+        }
         let mut marker = self.marker_from_pool(MarkerMode::Full);
         roots.trace(&mut marker);
         *self.marker.borrow_mut() = Some(marker);
@@ -2843,11 +2944,21 @@ impl Heap {
         self.last_sweep_stats.set(SweepStats::default());
     }
 
+    #[inline(always)]
+    fn read_link_cell(
+        &self,
+        cell_ptr: NonNull<Cell<Option<NonNull<GcBox<dyn Trace>>>>>,
+    ) -> Option<NonNull<GcBox<dyn Trace>>> {
+        unsafe { cell_ptr.as_ref().get() }
+    }
+
     fn sweep_budgeted(&self, max_units: isize) -> usize {
         let mut work = 0usize;
         let mut budget = max_units;
         let mut freed_bytes = 0usize;
-        let mut stats = SweepStats::default();
+        let mut freed_count = 0usize;
+        let mut visited_young = 0usize;
+        let mut visited_old = 0usize;
         let current_white = self.current_white();
         let dead_white = self.other_white();
         let mut prev_next_ptr = match self.sweep_prev_next.get() {
@@ -2867,43 +2978,54 @@ impl Heap {
             let header = self.header_from_ptr(ptr);
             let next = header.next.get();
             let age = header.age.get();
-            stats.record_visit(age);
+            if age.is_old() {
+                visited_old += 1;
+            } else {
+                visited_young += 1;
+            }
             let color = header.color.get();
             if color == dead_white {
                 prev_cell.set(next);
                 let size = header.size();
                 freed_bytes += size;
-                stats.record_free(size);
+                freed_count += 1;
                 self.correct_generation_pointers(ptr, next);
-                self.allocation_tokens
-                    .borrow_mut()
-                    .remove(&(ptr.as_ptr() as *const () as usize));
-                self.objects.set(self.objects.get().saturating_sub(1));
+                self.remove_allocation_token(ptr.as_ptr() as *const () as usize);
                 self.release_box(ptr);
             } else {
                 if matches!(color, Color::Black | Color::Gray) {
                     header.color.set(current_white);
                 }
-                prev_next_ptr = unsafe { NonNull::from(&(*ptr.as_ptr()).header.next) };
+                prev_next_ptr = NonNull::from(&header.next);
                 self.sweep_prev_next.set(Some(prev_next_ptr));
             }
             work += 1;
             budget -= 1;
         }
+        if freed_count > 0 {
+            self.objects
+                .set(self.objects.get().saturating_sub(freed_count));
+        }
         if freed_bytes > 0 {
             self.bytes.set(self.bytes.get().saturating_sub(freed_bytes));
         }
-        if stats.visited > 0 {
+        let visited = visited_young + visited_old;
+        if visited > 0 {
             let mut total = self.last_sweep_stats.get();
-            total.add(stats);
+            total.visited += visited;
+            total.visited_young += visited_young;
+            total.visited_old += visited_old;
+            total.freed += freed_count;
+            total.freed_bytes += freed_bytes;
             self.last_sweep_stats.set(total);
         }
         work
     }
 
+    #[inline(always)]
     fn push_next_revisit(
         next_revisit: &mut Vec<NonNull<GcBox<dyn Trace>>>,
-        seen: &mut IdentityHashSet,
+        header: &GcHeader,
         ptr: NonNull<GcBox<dyn Trace>>,
         age: GcAge,
     ) {
@@ -2911,8 +3033,9 @@ impl Heap {
             age,
             GcAge::Old0 | GcAge::Old1 | GcAge::Touched1 | GcAge::Touched2
         ) {
-            let id = ptr.as_ptr() as *const () as usize;
-            if seen.insert(id) {
+            let f = header.flags.get();
+            if (f & HDR_NEXT_REVISIT) == 0 {
+                header.flags.set(f | HDR_NEXT_REVISIT);
                 next_revisit.push(ptr);
             }
         }
@@ -2923,46 +3046,52 @@ impl Heap {
         mut prev_next_ptr: NonNull<Cell<Option<NonNull<GcBox<dyn Trace>>>>>,
         limit: Option<NonNull<GcBox<dyn Trace>>>,
         next_revisit: &mut Vec<NonNull<GcBox<dyn Trace>>>,
-        next_revisit_seen: &mut IdentityHashSet,
-        processed: &mut Option<OldRevisitTracker>,
         firstold1: &mut Option<NonNull<GcBox<dyn Trace>>>,
         freed_bytes: &mut usize,
         stats: &mut SweepStats,
-    ) -> (
-        NonNull<Cell<Option<NonNull<GcBox<dyn Trace>>>>>,
-        Option<NonNull<GcBox<dyn Trace>>>,
-    ) {
+    ) -> NonNull<Cell<Option<NonNull<GcBox<dyn Trace>>>>> {
         let current_white = self.current_white();
+        let limit_addr = match limit {
+            Some(p) => p.as_ptr() as *const () as usize,
+            None => 0,
+        };
+        let mut visited_young = 0usize;
+        let mut visited_old = 0usize;
+        let mut freed_count = 0usize;
+        let mut freed_bytes_local = 0usize;
         loop {
             let prev_cell = unsafe { prev_next_ptr.as_ref() };
             let Some(ptr) = prev_cell.get() else {
-                return (prev_next_ptr, None);
+                break;
             };
-            if Some(ptr) == limit {
-                return (prev_next_ptr, Some(ptr));
+            let ptr_addr = ptr.as_ptr() as *const () as usize;
+            if ptr_addr == limit_addr {
+                break;
             }
             let header = self.header_from_ptr(ptr);
             let next = header.next.get();
             let age = header.age.get();
-            stats.record_visit(age);
-            if let Some(processed) = processed.as_mut() {
-                processed.record_processed(ptr.as_ptr() as *const () as usize);
+            let flags = header.flags.get();
+            if (flags & HDR_OLD_REVISIT_PENDING) != 0 {
+                header.flags.set(flags & !HDR_OLD_REVISIT_PENDING);
             }
-            if header.color.get().is_white() && !age.is_old() {
+            if age.is_old() {
+                visited_old += 1;
+            } else {
+                visited_young += 1;
+            }
+            let color = header.color.get();
+            if color.is_white() && !age.is_old() {
                 prev_cell.set(next);
                 let size = header.size();
-                *freed_bytes += size;
-                stats.record_free(size);
-                self.correct_generation_pointers(ptr, next);
-                self.allocation_tokens
-                    .borrow_mut()
-                    .remove(&(ptr.as_ptr() as *const () as usize));
-                self.objects.set(self.objects.get().saturating_sub(1));
+                freed_bytes_local += size;
+                freed_count += 1;
+                self.remove_allocation_token(ptr_addr);
                 self.release_box(ptr);
                 continue;
             }
 
-            if !header.color.get().is_white() {
+            if !color.is_white() {
                 let next_age = age.next_after_minor();
                 header.age.set(next_age);
                 if next_age == GcAge::Old1 && firstold1.is_none() {
@@ -2973,30 +3102,37 @@ impl Heap {
                     GcAge::Touched1 | GcAge::Touched2 => header.color.set(Color::Black),
                     _ => {}
                 }
-                Self::push_next_revisit(next_revisit, next_revisit_seen, ptr, next_age);
+                Self::push_next_revisit(next_revisit, header, ptr, next_age);
             }
-            prev_next_ptr = unsafe { NonNull::from(&(*ptr.as_ptr()).header.next) };
+            prev_next_ptr = NonNull::from(&header.next);
         }
+        if freed_count > 0 {
+            self.objects
+                .set(self.objects.get().saturating_sub(freed_count));
+            *freed_bytes += freed_bytes_local;
+            stats.freed += freed_count;
+            stats.freed_bytes += freed_bytes_local;
+        }
+        stats.visited += visited_young + visited_old;
+        stats.visited_young += visited_young;
+        stats.visited_old += visited_old;
+        prev_next_ptr
     }
 
     fn sweep_young(&self) {
         let mut freed_bytes = 0usize;
         let mut next_revisit = std::mem::take(&mut *self.grayagain_scratch.borrow_mut());
         debug_assert!(next_revisit.is_empty(), "grayagain scratch must be parked empty");
-        let mut next_revisit_seen = IdentityHashSet::default();
         let mut firstold1 = None;
         let mut stats = SweepStats::default();
-        let old_revisit = self.take_grayagain();
-        let mut processed = OldRevisitTracker::new(&old_revisit);
+        let old_revisit = self.take_grayagain_for_sweep();
         let survival = self.survival.get();
         let old1 = self.old1.get();
 
-        let (psurvival, new_old1) = self.sweep_young_range(
+        let psurvival = self.sweep_young_range(
             NonNull::from(&self.head),
             survival,
             &mut next_revisit,
-            &mut next_revisit_seen,
-            &mut processed,
             &mut firstold1,
             &mut freed_bytes,
             &mut stats,
@@ -3005,22 +3141,20 @@ impl Heap {
             psurvival,
             old1,
             &mut next_revisit,
-            &mut next_revisit_seen,
-            &mut processed,
             &mut firstold1,
             &mut freed_bytes,
             &mut stats,
         );
+        let new_old1 = self.read_link_cell(psurvival);
+        let new_reallyold = old1;
 
         let finobjsur = self.finobjsur.get();
         let finobjold1 = self.finobjold1.get();
         let mut dummy_firstold1 = None;
-        let (pfinobjsur, new_finobjold1) = self.sweep_young_range(
+        let pfinobjsur = self.sweep_young_range(
             NonNull::from(&self.finobj),
             finobjsur,
             &mut next_revisit,
-            &mut next_revisit_seen,
-            &mut processed,
             &mut dummy_firstold1,
             &mut freed_bytes,
             &mut stats,
@@ -3029,37 +3163,30 @@ impl Heap {
             pfinobjsur,
             finobjold1,
             &mut next_revisit,
-            &mut next_revisit_seen,
-            &mut processed,
             &mut dummy_firstold1,
             &mut freed_bytes,
             &mut stats,
         );
+        let new_finobjold1 = self.read_link_cell(pfinobjsur);
+        let new_finobjrold = finobjold1;
+
         self.sweep_young_range(
             NonNull::from(&self.tobefnz),
             None,
             &mut next_revisit,
-            &mut next_revisit_seen,
-            &mut processed,
             &mut dummy_firstold1,
             &mut freed_bytes,
             &mut stats,
         );
 
-        if let Some(processed) = processed.as_mut() {
-            processed.finish();
-        }
-
         for &ptr in &old_revisit {
-            let id = ptr.as_ptr() as *const () as usize;
-            if processed
-                .as_ref()
-                .is_some_and(|processed| processed.was_processed(id))
-            {
+            let header = self.header_from_ptr(ptr);
+            let flags = header.flags.get();
+            if (flags & HDR_OLD_REVISIT_PENDING) == 0 {
                 continue;
             }
+            header.flags.set(flags & !HDR_OLD_REVISIT_PENDING);
             stats.revisit += 1;
-            let header = self.header_from_ptr(ptr);
             if header.color.get().is_white() {
                 continue;
             }
@@ -3072,7 +3199,7 @@ impl Heap {
             if matches!(age, GcAge::Touched1 | GcAge::Touched2) {
                 header.color.set(Color::Black);
             }
-            Self::push_next_revisit(&mut next_revisit, &mut next_revisit_seen, ptr, next_age);
+            Self::push_next_revisit(&mut next_revisit, header, ptr, next_age);
         }
 
         if freed_bytes > 0 {
@@ -3081,12 +3208,12 @@ impl Heap {
         let mut recycled = old_revisit;
         recycled.clear();
         *self.grayagain_scratch.borrow_mut() = recycled;
-        self.replace_grayagain(next_revisit);
-        self.reallyold.set(old1);
+        self.install_next_grayagain(next_revisit);
+        self.reallyold.set(new_reallyold);
         self.old1.set(new_old1);
         self.survival.set(self.head.get());
         self.firstold1.set(firstold1);
-        self.finobjrold.set(finobjold1);
+        self.finobjrold.set(new_finobjrold);
         self.finobjold1.set(new_finobjold1);
         self.finobjsur.set(self.finobj.get());
         self.last_sweep_stats.set(stats);
@@ -3126,6 +3253,7 @@ impl Heap {
             self.for_each_header(|header| {
                 header.color.set(current_white);
             });
+            self.colors_dirty.set(false);
             self.state.set(GcState::Pause);
         }
     }
@@ -3244,6 +3372,7 @@ impl Heap {
         self.clear_generation_cursors();
         self.state.set(GcState::Pause);
         self.allocation_tokens.borrow_mut().clear();
+        self.allocation_token_count.set(0);
 
         let mut passes = 0usize;
         loop {
@@ -3267,6 +3396,7 @@ impl Heap {
         }
 
         self.allocation_tokens.borrow_mut().clear();
+        self.allocation_token_count.set(0);
         self.bytes.set(0);
         self.objects.set(0);
     }

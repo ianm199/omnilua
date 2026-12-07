@@ -1829,7 +1829,13 @@ pub struct GlobalState {
     /// have an `_ENV` upvalue never appears here — its environment is that
     /// upvalue's closed value. Empty (and never read) on 5.2–5.5. Traced as a
     /// root and pruned of dead-closure entries after each collection.
-    pub closure_envs: std::collections::HashMap<usize, LuaValue>,
+    pub closure_envs: std::collections::HashMap<
+        usize,
+        (
+            lua_types::gc::GcWeak<lua_types::closure::LuaLClosure>,
+            LuaValue,
+        ),
+    >,
 
     pub memerrmsg: GcRef<LuaString>,
 
@@ -4556,12 +4562,16 @@ fn barrier_any(
 /// other borrow held across a collect point un-roots that coroutine for the
 /// whole cycle — the bug-A root-loss class from issue #140 — so debug builds
 /// assert the failure count stays within snapshot coverage.
-fn trace_reachable_threads(
+fn trace_marked_threads_fixed_point(
     global: &GlobalState,
     _current_thread_id: u64,
     marker: &mut lua_gc::Marker,
 ) {
     use lua_gc::Trace;
+
+    if global.threads.is_empty() {
+        return;
+    }
 
     #[cfg(debug_assertions)]
     let mut uncovered_borrowed: Vec<u64> = Vec::new();
@@ -4587,8 +4597,6 @@ fn trace_reachable_threads(
         }
     }
 
-    remark_legacy_open_upvalues(global, marker);
-
     #[cfg(debug_assertions)]
     debug_assert!(
         uncovered_borrowed.len() <= global.suspended_parent_stacks.len(),
@@ -4602,6 +4610,15 @@ fn trace_reachable_threads(
         uncovered_borrowed,
         global.suspended_parent_stacks.len()
     );
+}
+
+fn trace_reachable_threads(
+    global: &GlobalState,
+    current_thread_id: u64,
+    marker: &mut lua_gc::Marker,
+) {
+    trace_marked_threads_fixed_point(global, current_thread_id, marker);
+    remark_legacy_open_upvalues(global, marker);
 }
 
 /// Legacy (5.1/5.2/5.3) `remarkupvals` (lgc.c). After the main mark phase has
@@ -4739,7 +4756,7 @@ fn close_open_upvalues_for_unreachable_threads(global: &GlobalState, marker: &mu
             continue;
         };
         for uv in thread.openupval.iter() {
-            if !marker.is_visited(uv.identity()) {
+            if !marker.is_marked_or_old(uv.0) {
                 continue;
             }
             let Some((thread_id, idx)) = uv.try_open_payload() else {
@@ -4772,9 +4789,8 @@ fn record_dead_interned_strings(
 ) {
     let mut dead = dead_pairs.borrow_mut();
     for s in global.interned_lt.iter() {
-        let id = s.identity();
-        if !marker.is_visited(id) {
-            dead.push((s.hash(), id));
+        if !marker.is_marked_or_old(s.0) {
+            dead.push((s.hash(), s.identity()));
         }
     }
 }
@@ -4914,7 +4930,7 @@ impl<'a> GcHandle<'a> {
         } else {
             {
                 let mut g = self._state.global_mut();
-                g.heap.reset_all_ages();
+                g.heap.clear_generation_cursors();
                 g.finalizers.reset_generation_boundaries();
             }
             let total = self._state.global().total_bytes();
@@ -5011,7 +5027,11 @@ impl<'a> GcHandle<'a> {
                 newly_unreachable.borrow_mut().reserve(finalizer_capacity);
                 alive_thread_ids.borrow_mut().reserve(thread_capacity);
                 trace_reachable_threads(&*global, global.current_thread_id, marker);
+                let visited_before_close = marker.visited_count();
                 close_open_upvalues_for_unreachable_threads(&*global, marker);
+                if marker.visited_count() != visited_before_close {
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
+                }
                 // Lua 5.1 weak-key tables are NOT ephemerons. In 5.1
                 // `traversetable` (lgc.c) a `__mode='k'` table still marks its
                 // VALUES strongly (`if (!weakvalue) markvalue(g, gval(n))`), so
@@ -5045,6 +5065,7 @@ impl<'a> GcHandle<'a> {
                     if marker.visited_count() == visited_before {
                         break;
                     }
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
                 }
                 // Clear dead weak VALUES before finalizer resurrection,
                 // mirroring C's `clearvalues(g->weak, NULL)` /
@@ -5088,6 +5109,9 @@ impl<'a> GcHandle<'a> {
                     }
                 }
                 marker.drain_gray_queue();
+                if !newly_unreachable.borrow().is_empty() {
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
+                }
                 loop {
                     let visited_before = marker.visited_count();
                     for t in &weak_tables_snapshot.ephemeron {
@@ -5113,6 +5137,7 @@ impl<'a> GcHandle<'a> {
                     if marker.visited_count() == visited_before {
                         break;
                     }
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
                 }
                 // Clear dead weak KEYS post-resurrection, mirroring C's
                 // `clearkeys(g->ephemeron, NULL)` / `clearkeys(g->allweak,
@@ -5156,11 +5181,13 @@ impl<'a> GcHandle<'a> {
                         }
                     }
                 }
-                {
+                if !global.closure_envs.is_empty() {
                     let mut alive = alive_closure_env_ids.borrow_mut();
-                    for id in global.closure_envs.keys() {
-                        if marker.is_visited(*id) {
-                            alive.insert(*id);
+                    for (id, (owner, _)) in global.closure_envs.iter() {
+                        if let Some(cl) = owner.upgrade() {
+                            if marker.is_marked_or_old(cl.0) {
+                                alive.insert(*id);
+                            }
                         }
                     }
                 }
@@ -5186,26 +5213,34 @@ impl<'a> GcHandle<'a> {
         let alive_closure_env_ids = alive_closure_env_ids.into_inner();
         let dead_interned = dead_interned.into_inner();
         let mut g = state_ref.global.borrow_mut();
-        remove_dead_interned_strings(&mut *g, dead_interned);
-        g.weak_tables_registry.retain_identities(&alive_set);
-        let main_thread_id = g.main_thread_id;
-        g.threads.retain(|id, _| alive_thread_ids.contains(id));
-        g.cross_thread_upvals
-            .retain(|(id, _), _| *id == main_thread_id || alive_thread_ids.contains(id));
-        // Lua 5.1 side maps (empty on 5.2–5.5): drop a coroutine's per-thread
-        // global table once the coroutine is gone, and a closure's stored
-        // environment once that closure is no longer visited.
-        g.thread_globals
-            .retain(|id, _| alive_thread_ids.contains(id));
-        g.closure_envs
-            .retain(|id, _| alive_closure_env_ids.contains(id));
-        // Move newly-unreachable finalizables from `pending_finalizers` to
-        // `to_be_finalized`. The latter is rooted by `GlobalState::trace`,
-        // so these tables remain alive until their `__gc` runs.
-        let promoted = g.finalizers.promote_pending_to_finalized(promote);
-        for object in &promoted {
-            if let Some(ptr) = object.heap_ptr() {
-                g.heap.move_finobj_to_tobefnz(ptr);
+        if !dead_interned.is_empty() {
+            remove_dead_interned_strings(&mut *g, dead_interned);
+        }
+        if weak_table_capacity > 0 {
+            g.weak_tables_registry.retain_identities(&alive_set);
+        }
+        if !g.threads.is_empty() {
+            let main_thread_id = g.main_thread_id;
+            g.threads.retain(|id, _| alive_thread_ids.contains(id));
+            if !g.cross_thread_upvals.is_empty() {
+                g.cross_thread_upvals
+                    .retain(|(id, _), _| *id == main_thread_id || alive_thread_ids.contains(id));
+            }
+            if !g.thread_globals.is_empty() {
+                g.thread_globals
+                    .retain(|id, _| alive_thread_ids.contains(id));
+            }
+        }
+        if !g.closure_envs.is_empty() {
+            g.closure_envs
+                .retain(|id, _| alive_closure_env_ids.contains(id));
+        }
+        if !promote.is_empty() {
+            let promoted = g.finalizers.promote_pending_to_finalized(promote);
+            for object in &promoted {
+                if let Some(ptr) = object.heap_ptr() {
+                    g.heap.move_finobj_to_tobefnz(ptr);
+                }
             }
         }
         if matches!(mode, HeapCollectMode::Minor) {
@@ -5362,7 +5397,11 @@ impl<'a> GcHandle<'a> {
                 newly_unreachable.borrow_mut().reserve(finalizer_capacity);
                 alive_thread_ids.borrow_mut().reserve(thread_capacity);
                 trace_reachable_threads(&*global, global.current_thread_id, marker);
+                let visited_before_close = marker.visited_count();
                 close_open_upvalues_for_unreachable_threads(&*global, marker);
+                if marker.visited_count() != visited_before_close {
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
+                }
                 // Lua 5.1 weak-key tables are NOT ephemerons; see the
                 // full-collect hook above. `__mode='k'` still marks its values
                 // strongly so a value referencing its own weak key survives.
@@ -5371,8 +5410,7 @@ impl<'a> GcHandle<'a> {
                 loop {
                     let visited_before = marker.visited_count();
                     for t in &weak_tables_snapshot.ephemeron {
-                        let t_id = t.identity();
-                        if !marker.is_visited(t_id) {
+                        if !marker.is_marked(t.0) {
                             continue;
                         }
                         if legacy_weak_key_values {
@@ -5382,7 +5420,9 @@ impl<'a> GcHandle<'a> {
                                 v.trace(marker);
                             }
                         } else {
-                            let to_mark = t.ephemeron_values_to_mark(&|id| marker.is_visited(id));
+                            let to_mark = t.ephemeron_values_to_mark_with_value(&|v| {
+                                lua_value_marked_or_old(marker, v)
+                            });
                             for v in &to_mark {
                                 v.trace(marker);
                             }
@@ -5392,6 +5432,7 @@ impl<'a> GcHandle<'a> {
                     if marker.visited_count() == visited_before {
                         break;
                     }
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
                 }
                 // Clear dead weak VALUES before finalizer resurrection,
                 // mirroring C's `clearvalues(g->weak, NULL)` /
@@ -5410,9 +5451,11 @@ impl<'a> GcHandle<'a> {
                     .iter()
                     .chain(weak_tables_snapshot.all_weak.iter())
                 {
-                    let to_mark =
-                        t.prune_weak_dead_with(&|_| true, &|id| marker.is_visited(id));
-                    if marker.is_visited(t.identity()) {
+                    let to_mark = t.prune_weak_dead_with_value(
+                        &|_| true,
+                        &|v| lua_value_marked_or_old(marker, v),
+                    );
+                    if marker.is_marked(t.0) {
                         for v in &to_mark {
                             v.trace(marker);
                         }
@@ -5420,17 +5463,19 @@ impl<'a> GcHandle<'a> {
                 }
                 marker.drain_gray_queue();
                 for pf in &pending_snapshot {
-                    if !marker.is_visited(pf.identity()) {
+                    if !finalizer_marked_or_old(marker, pf) {
                         pf.mark(marker);
                         newly_unreachable.borrow_mut().push(pf.clone());
                     }
                 }
                 marker.drain_gray_queue();
+                if !newly_unreachable.borrow().is_empty() {
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
+                }
                 loop {
                     let visited_before = marker.visited_count();
                     for t in &weak_tables_snapshot.ephemeron {
-                        let t_id = t.identity();
-                        if !marker.is_visited(t_id) {
+                        if !marker.is_marked(t.0) {
                             continue;
                         }
                         if legacy_weak_key_values {
@@ -5440,7 +5485,9 @@ impl<'a> GcHandle<'a> {
                                 v.trace(marker);
                             }
                         } else {
-                            let to_mark = t.ephemeron_values_to_mark(&|id| marker.is_visited(id));
+                            let to_mark = t.ephemeron_values_to_mark_with_value(&|v| {
+                                lua_value_marked_or_old(marker, v)
+                            });
                             for v in &to_mark {
                                 v.trace(marker);
                             }
@@ -5450,6 +5497,7 @@ impl<'a> GcHandle<'a> {
                     if marker.visited_count() == visited_before {
                         break;
                     }
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
                 }
                 // Clear dead weak KEYS post-resurrection, mirroring C's
                 // `clearkeys(g->ephemeron, NULL)` / `clearkeys(g->allweak,
@@ -5462,17 +5510,19 @@ impl<'a> GcHandle<'a> {
                     .iter()
                     .chain(weak_tables_snapshot.all_weak.iter())
                 {
-                    if !marker.is_visited(t.identity()) {
+                    if !marker.is_marked(t.0) {
                         continue;
                     }
-                    let to_mark =
-                        t.prune_weak_dead_with(&|id| marker.is_visited(id), &|_| true);
+                    let to_mark = t.prune_weak_dead_with_value(
+                        &|v| lua_value_marked_or_old(marker, v),
+                        &|_| true,
+                    );
                     for v in &to_mark {
                         v.trace(marker);
                     }
                 }
                 for t in weak_snapshot_tables(&weak_tables_snapshot) {
-                    if marker.is_visited(t.identity()) {
+                    if marker.is_marked(t.0) {
                         alive_ids.borrow_mut().insert(t.identity());
                     }
                 }
@@ -5485,11 +5535,13 @@ impl<'a> GcHandle<'a> {
                         }
                     }
                 }
-                {
+                if !global.closure_envs.is_empty() {
                     let mut alive = alive_closure_env_ids.borrow_mut();
-                    for id in global.closure_envs.keys() {
-                        if marker.is_visited(*id) {
-                            alive.insert(*id);
+                    for (id, (owner, _)) in global.closure_envs.iter() {
+                        if let Some(cl) = owner.upgrade() {
+                            if marker.is_marked_or_old(cl.0) {
+                                alive.insert(*id);
+                            }
                         }
                     }
                 }
@@ -5592,6 +5644,7 @@ impl<'a> GcHandle<'a> {
                     if marker.visited_count() == visited_before {
                         break;
                     }
+                    trace_marked_threads_fixed_point(&*global, global.current_thread_id, marker);
                 }
                 for t in weak_snapshot_tables(&weak_tables_snapshot) {
                     if marker.is_visited(t.identity()) {

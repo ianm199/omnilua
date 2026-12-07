@@ -104,7 +104,7 @@ impl Trace for GlobalState {
         for value in self.thread_globals.values() {
             value.trace(m);
         }
-        for value in self.closure_envs.values() {
+        for (_, value) in self.closure_envs.values() {
             value.trace(m);
         }
 

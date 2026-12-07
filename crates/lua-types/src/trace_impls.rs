@@ -187,7 +187,7 @@ impl Trace for LuaProto {
             .cache
             .borrow()
             .as_ref()
-            .map_or(false, |c| !m.is_visited(c.identity()));
+            .map_or(false, |c| !m.is_marked_or_old(c.0));
         if drop_cache {
             *self.cache.borrow_mut() = None;
         }

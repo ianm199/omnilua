@@ -8,8 +8,10 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 
-[lints]
-workspace = true
+# Per harness/unsafe-budgets.toml, this crate holds five unsafe helpers in
+# vm.rs for verified-bytecode frame pointer reads/writes (pc, k, registers).
+[lints.rust]
+unsafe_code = "deny"
 
 [features]
 opcode-profile = []

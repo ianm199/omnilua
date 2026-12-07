@@ -2385,6 +2385,14 @@ pub struct LuaState {
     /// Cached `"__index"` tag-method string (`GlobalState.tmname[Index]`),
     /// avoiding a `RefCell<GlobalState>` borrow on every metatable lookup.
     pub(crate) cached_tm_index: Option<GcRef<LuaString>>,
+
+    /// Active hook-trap latch mirrored from the current Lua frame so
+    /// `vm::execute` does not keep a live `trap` local in the dispatch loop.
+    pub(crate) vm_trap: bool,
+
+    /// Cached version-mode bits for `vm::execute` (`bit 0` = legacy `for`,
+    /// `bit 1` = Lua 5.5 `tfor` register layout).
+    pub(crate) vm_flags: u8,
 }
 
 impl LuaState {
@@ -3102,6 +3110,7 @@ impl LuaState {
     pub fn stack_available(&mut self) -> usize {
         (self.stack_last.0 as usize).saturating_sub(self.top.0 as usize)
     }
+    #[inline(always)]
     pub fn check_stack(&mut self, n: i32) -> Result<(), LuaError> {
         let free = (self.stack_last.0 as i32) - (self.top.0 as i32);
         if free <= n {
@@ -3208,6 +3217,15 @@ impl LuaState {
         } else {
             false
         }
+    }
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn refresh_vm_trap(&mut self, idx: CallInfoIdx) {
+        self.vm_trap = if self.hookmask != 0 {
+            self.call_info[idx.as_usize()].trap()
+        } else {
+            false
+        };
     }
     #[cold]
     #[inline(never)]
@@ -6477,6 +6495,8 @@ pub fn new_thread(state: &mut LuaState, initial_body: Option<LuaValue>) -> Resul
         cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
         cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
         cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
+        vm_trap: false,
+        vm_flags: 0,
     };
 
     preinit_thread(&mut new_thread, global_rc);
@@ -6763,6 +6783,8 @@ pub fn new_state() -> Option<LuaState> {
         cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
         cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
         cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
+        vm_trap: false,
+        vm_flags: 0,
     };
 
     preinit_thread(&mut main_thread, global_rc.clone());

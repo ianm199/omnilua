@@ -658,11 +658,11 @@ pub(crate) fn undump(
     let proto_ref = GcRef::new(proto);
     proto_ref.account_buffer(proto_ref.buffer_bytes() as isize);
 
-    debug_assert_eq!(
-        nupvalues,
-        proto_ref.upvalues.len(),
-        "upvalue count mismatch between closure header and prototype"
-    );
+    if nupvalues != proto_ref.upvalues.len() {
+        return Err(load_error(&s, "upvalue count mismatch"));
+    }
+    let vm_flags = crate::vm::vm_flags_for_version(s.state.global().lua_version);
+    crate::verify::verify_proto_tree(&proto_ref, vm_flags)?;
 
     // Route the closure through the canonical constructor: it fires
     // `mark_gc_check_needed`, fills the `nupvalues` upvalue slots with fresh

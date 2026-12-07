@@ -6,7 +6,7 @@ use crate::gc::GcRef;
 use crate::opcode::Instruction;
 use crate::string::LuaString;
 use crate::value::LuaValue;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 #[derive(Debug)]
 pub struct LuaProto {
@@ -41,6 +41,11 @@ pub struct LuaProto {
     /// Whether the named vararg parameter must be materialized as a real table.
     /// If false, indexed reads can be served directly from hidden vararg slots.
     pub vararg_table_needed: bool,
+    /// Bitmask of VM flag modes under which bytecode bounds have been verified.
+    /// Only set via [`LuaProto::mark_verified`] once the proto is frozen in a
+    /// `GcRef`, ensuring `code`, `k`, `p`, `upvalues`, and `maxstacksize` stay
+    /// immutable after verification.
+    verified_mask: Cell<u8>,
 }
 
 impl LuaProto {
@@ -62,7 +67,20 @@ impl LuaProto {
             cache: RefCell::new(None),
             vararg_table_reg: None,
             vararg_table_needed: false,
+            verified_mask: Cell::new(0),
         }
+    }
+
+    #[inline(always)]
+    pub fn is_verified_for(&self, mode_bit: u8) -> bool {
+        (self.verified_mask.get() & mode_bit) != 0
+    }
+
+    #[inline]
+    pub fn mark_verified(proto: &GcRef<LuaProto>, mode_bit: u8) {
+        proto
+            .verified_mask
+            .set(proto.verified_mask.get() | mode_bit);
     }
 
     /// Bytes owned outside the `GcBox` header/object allocation.

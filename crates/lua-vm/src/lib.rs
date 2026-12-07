@@ -16,6 +16,7 @@ pub mod table;
 pub mod tagmethods;
 pub mod trace_impls;
 pub mod undump;
+pub(crate) mod verify;
 pub mod vm;
 pub mod zio;
 

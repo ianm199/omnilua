@@ -701,7 +701,7 @@ pub(crate) fn poscall(
 /// on a reused C slot); both default constructors are now identical, so a
 /// single write covers either frame kind.
 #[inline(always)]
-fn prep_call_info(
+pub(crate) fn prep_call_info(
     state: &mut LuaState,
     func_idx: StackIdx,
     nret: i32,
@@ -1001,7 +1001,7 @@ pub(crate) fn precall(
 /// (the body of the loop in `luaD_precall`).
 #[cold]
 #[inline(never)]
-fn fill_missing_params(state: &mut LuaState, mut narg: i32, nfixparams: i32) {
+pub(crate) fn fill_missing_params(state: &mut LuaState, mut narg: i32, nfixparams: i32) {
     while narg < nfixparams {
         let top = state.top_idx();
         state.set_at(top, LuaValue::Nil);

@@ -457,16 +457,22 @@ fn frexp(x: f64) -> (f64, i32) {
 
 // ── TableInner ─────────────────────────────────────────────────────────────────
 
-const NODE_POOL_MAX_LSIZE: usize = 3; // power-of-two lengths 1, 2, 4, 8
-const NODE_POOL_CAP: usize = 16384;
-const ARRAY_POOL_MAX_LEN: usize = 8; // exact lengths 1..=8
-const ARRAY_POOL_CAP: usize = 8192;
+const NODE_POOL_MAX_LSIZE: usize = 5; // power-of-two lengths 1, 2, 4, 8, 16, 32
+const NODE_POOL_CAPS: [usize; NODE_POOL_MAX_LSIZE + 1] = [32768, 32768, 32768, 16384, 4096, 2048];
+const ARRAY_POOL_MAX_LEN: usize = 16; // exact lengths 1..=16
+const ARRAY_POOL_CAP_SMALL: usize = 16384; // lengths 1..=8
+const ARRAY_POOL_CAP_MED: usize = 4096; // lengths 9..=16
 
 thread_local! {
-    static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> =
-        const { RefCell::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]) };
+    static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> = const {
+        RefCell::new([
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        ])
+    };
     static SMALL_ARRAY_POOL: RefCell<[Vec<Box<[LuaValue]>>; ARRAY_POOL_MAX_LEN]> = const {
         RefCell::new([
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
         ])
@@ -511,7 +517,7 @@ fn recycle_node_slice(buf: Box<[TableNode]>, lsize: u8) {
         let _ = SMALL_NODE_POOL.try_with(|pool| {
             let mut pools = pool.borrow_mut();
             let bucket = &mut pools[idx];
-            if bucket.len() < NODE_POOL_CAP {
+            if bucket.len() < NODE_POOL_CAPS[idx] {
                 bucket.push(buf);
             }
         });
@@ -539,7 +545,12 @@ fn recycle_array_slice(buf: Box<[LuaValue]>) {
         let _ = SMALL_ARRAY_POOL.try_with(|pool| {
             let mut pools = pool.borrow_mut();
             let bucket = &mut pools[len - 1];
-            if bucket.len() < ARRAY_POOL_CAP {
+            let cap = if len <= 8 {
+                ARRAY_POOL_CAP_SMALL
+            } else {
+                ARRAY_POOL_CAP_MED
+            };
+            if bucket.len() < cap {
                 bucket.push(buf);
             }
         });

@@ -305,6 +305,37 @@ pub fn str_len(state: &mut LuaState) -> Result<usize, LuaError> {
 /// bytes rooted across the `check_arg_integer` / `opt_arg_integer` calls (none
 /// of which can collect the string at arg #1).
 pub fn str_sub(state: &mut LuaState) -> Result<usize, LuaError> {
+    let base = state.ci_base(state.ci).0 as usize;
+    let top = state.top.0 as usize;
+    let nargs = top.saturating_sub(base);
+    if nargs >= 2 {
+        if let (LuaValue::Str(s_ref), LuaValue::Int(start_i)) =
+            (state.stack[base].val, state.stack[base + 1].val)
+        {
+            let end_opt = if nargs == 2 {
+                Some(-1i64)
+            } else {
+                match state.stack[base + 2].val {
+                    LuaValue::Int(e) => Some(e),
+                    LuaValue::Nil => Some(-1i64),
+                    _ => None,
+                }
+            };
+            if let Some(end_raw) = end_opt {
+                let s: &[u8] = s_ref.as_bytes();
+                let l = s.len();
+                let start = pos_relat_i(start_i, l);
+                let end = get_end_pos(end_raw, l);
+                let out = if start <= end {
+                    state.intern_str(&s[(start - 1)..end])?
+                } else {
+                    state.intern_str(b"")?
+                };
+                state.push(LuaValue::Str(out));
+                return Ok(1);
+            }
+        }
+    }
     let s_ref = match state.to_lua_string(1) {
         Some(r) => r,
         None => {

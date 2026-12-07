@@ -578,41 +578,86 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
     }
 
     // Lightweight float-register hint pass for Float-first arithmetic quickening.
-    // Even if a register later holds a non-float at runtime, QOP_*_FF still
-    // checks tags and falls back to Int / mixed-number semantics faithfully.
+    // Tracks registers known to hold a Float without clearing conservatively on
+    // non-float overwrites so mixed Int/Float expressions (like `ij*(ij-1)*0.5`)
+    // stay on the general arithmetic opcodes instead of hitting cold fallbacks.
     let mut float_reg = [false; 256];
-    for &inst in code {
+    let mut is_float_at = vec![false; len];
+    for (idx, &inst) in code.iter().enumerate() {
         let op = inst.raw() & 0x7F;
         let a = (inst.arg_a() as usize) & 0xFF;
+        if is_target[idx] {
+            // Do not assume floatness across unknown control-flow merges unless
+            // preserved by the loop; keep existing float_reg hints for loop bodies
+            // initialized before the loop header (e.g. `Zr = 0.0; while ...`).
+        }
         match op {
             OP_LOADF | OP_DIV | OP_DIVK | OP_POW | OP_POWK => {
                 float_reg[a] = true;
             }
             OP_LOADK => {
-                if matches!(proto.k[inst.arg_bx() as usize], lua_types::value::LuaValue::Float(_))
-                {
-                    float_reg[a] = true;
-                }
+                float_reg[a] = matches!(
+                    proto.k[inst.arg_bx() as usize],
+                    lua_types::value::LuaValue::Float(_)
+                );
             }
             OP_MOVE => {
                 let b = (inst.arg_b() as usize) & 0xFF;
-                if float_reg[b] {
-                    float_reg[a] = true;
-                }
+                float_reg[a] = float_reg[b];
             }
             OP_ADDK | OP_SUBK | OP_MULK => {
                 let b = (inst.arg_b() as usize) & 0xFF;
-                if float_reg[b]
-                    || matches!(proto.k[inst.arg_c() as usize], lua_types::value::LuaValue::Float(_))
-                {
-                    float_reg[a] = true;
+                let k_is_float = matches!(
+                    proto.k[inst.arg_c() as usize],
+                    lua_types::value::LuaValue::Float(_)
+                );
+                if float_reg[b] && k_is_float {
+                    is_float_at[idx] = true;
                 }
+                float_reg[a] = float_reg[b] || k_is_float;
             }
             OP_ADD | OP_SUB | OP_MUL => {
                 let b = (inst.arg_b() as usize) & 0xFF;
                 let c = (inst.arg_c() as usize) & 0xFF;
-                if float_reg[b] || float_reg[c] {
-                    float_reg[a] = true;
+                if float_reg[b] && float_reg[c] {
+                    is_float_at[idx] = true;
+                }
+                float_reg[a] = float_reg[b] || float_reg[c];
+            }
+            OP_LOADI | OP_LOADFALSE | OP_LFALSESKIP | OP_LOADTRUE | OP_LOADKX | OP_GETUPVAL
+            | OP_GETTABUP | OP_GETTABLE | OP_GETI | OP_GETFIELD | OP_NEWTABLE | OP_ADDI
+            | OP_MODK | OP_IDIVK | OP_BANDK | OP_BORK | OP_BXORK | OP_SHRI | OP_SHLI | OP_MOD
+            | OP_IDIV | OP_BAND | OP_BOR | OP_BXOR | OP_SHL | OP_SHR | OP_BNOT | OP_NOT
+            | OP_LEN | OP_CONCAT | OP_CLOSURE | OP_GETVARG => {
+                float_reg[a] = false;
+            }
+            OP_LOADNIL => {
+                let b = inst.arg_b() as usize;
+                for r in a..=(a + b).min(255) {
+                    float_reg[r] = false;
+                }
+            }
+            OP_SELF => {
+                float_reg[a] = false;
+                if a + 1 < 256 {
+                    float_reg[a + 1] = false;
+                }
+            }
+            OP_CALL => {
+                let c = inst.arg_c() as usize;
+                if c == 0 {
+                    for r in a..256 {
+                        float_reg[r] = false;
+                    }
+                } else {
+                    for r in a..(a + c.saturating_sub(1)).min(256) {
+                        float_reg[r] = false;
+                    }
+                }
+            }
+            OP_FORPREP | OP_FORLOOP => {
+                if a + 3 < 256 {
+                    float_reg[a + 3] = false;
                 }
             }
             _ => {}
@@ -721,10 +766,8 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
                     && op1 == OP_MMBIN
                     && (op2 == OP_ADD || op2 == OP_SUB)
                     && (code[idx + 3].raw() & 0x7F) == OP_MMBIN
-                    && float_reg[(i0.arg_b() as usize) & 0xFF]
-                    && float_reg[(i0.arg_c() as usize) & 0xFF]
-                    && float_reg[(i2.arg_b() as usize) & 0xFF]
-                    && float_reg[(i2.arg_c() as usize) & 0xFF]
+                    && is_float_at[idx]
+                    && is_float_at[idx + 2]
                 {
                     exec[idx] = with_op(
                         i0,
@@ -775,37 +818,15 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
             }
         }
 
-        // Float-first arithmetic quickening for float-typed expressions.
-        match op0 {
-            OP_ADD => {
-                if float_reg[(i0.arg_b() as usize) & 0xFF]
-                    && float_reg[(i0.arg_c() as usize) & 0xFF]
-                {
-                    exec[idx] = with_op(i0, QOP_ADD_FF);
-                }
+        // Float-first arithmetic quickening for strictly float-typed expressions.
+        if is_float_at[idx] {
+            match op0 {
+                OP_ADD => exec[idx] = with_op(i0, QOP_ADD_FF),
+                OP_SUB => exec[idx] = with_op(i0, QOP_SUB_FF),
+                OP_MUL => exec[idx] = with_op(i0, QOP_MUL_FF),
+                OP_MULK => exec[idx] = with_op(i0, QOP_MULK_FF),
+                _ => {}
             }
-            OP_SUB => {
-                if float_reg[(i0.arg_b() as usize) & 0xFF]
-                    && float_reg[(i0.arg_c() as usize) & 0xFF]
-                {
-                    exec[idx] = with_op(i0, QOP_SUB_FF);
-                }
-            }
-            OP_MUL => {
-                if float_reg[(i0.arg_b() as usize) & 0xFF]
-                    && float_reg[(i0.arg_c() as usize) & 0xFF]
-                {
-                    exec[idx] = with_op(i0, QOP_MUL_FF);
-                }
-            }
-            OP_MULK => {
-                if float_reg[(i0.arg_b() as usize) & 0xFF]
-                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Float(_))
-                {
-                    exec[idx] = with_op(i0, QOP_MULK_FF);
-                }
-            }
-            _ => {}
         }
 
         // Skip over two-word EXTRAARG payloads so they are never examined as heads.

@@ -1067,17 +1067,14 @@ fn parser_hook(
         std::process::exit(0);
     }
     let nupvals = proto.upvalues.len();
-    let mut upvals = Vec::with_capacity(nupvals);
-    for _ in 0..nupvals {
-        upvals.push(std::cell::Cell::new(GcRef::new(UpVal::closed(
-            LuaValue::Nil,
-        ))));
-    }
+    let upvals = lua_types::closure::UpvalSlots::from_fn(nupvals, |_| {
+        GcRef::new(UpVal::closed(LuaValue::Nil))
+    });
     let proto_ref = GcRef::new(*proto);
     proto_ref.account_buffer(proto_ref.buffer_bytes() as isize);
     let closure = GcRef::new(LuaLClosure {
         proto: proto_ref,
-        upvals: upvals.into_boxed_slice(),
+        upvals,
     });
     closure.account_buffer(closure.buffer_bytes() as isize);
     Ok(closure)

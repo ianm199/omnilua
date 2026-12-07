@@ -115,24 +115,42 @@ pub type LuaByteBuildHasher = BuildHasherDefault<LuaByteHasher>;
 ///   during the GC mark phase, replacing the O(table·log live)
 ///   sort + binary-search retain that dominated churn-heavy profiles
 ///   (concat_chain 20260609T2201Z: intern machinery ~25% of wall).
+#[derive(Clone, Copy)]
+struct InternSlot {
+    hash: u32,
+    len: u8,
+    s: Option<GcRef<LuaString>>,
+}
+
+impl InternSlot {
+    const EMPTY: Self = InternSlot {
+        hash: 0,
+        len: 0,
+        s: None,
+    };
+}
+
+/// Flat open-addressed short-string intern table. Stores `(hash, len, Option<GcRef<LuaString>>)`
+/// inline (16 bytes per slot) so probes reject hash and length mismatches without dereferencing
+/// `GcBox<LuaString>`, and deletes via backward-shift removal so tombstones never accumulate.
 pub struct InternedStringMap {
-    buckets: Vec<Vec<GcRef<LuaString>>>,
+    slots: Box<[InternSlot]>,
     count: usize,
 }
 
 impl Default for InternedStringMap {
     fn default() -> Self {
         InternedStringMap {
-            buckets: (0..64).map(|_| Vec::new()).collect(),
+            slots: vec![InternSlot::EMPTY; 64].into_boxed_slice(),
             count: 0,
         }
     }
 }
 
 impl InternedStringMap {
-    #[inline]
+    #[inline(always)]
     fn mask(&self) -> usize {
-        self.buckets.len() - 1
+        self.slots.len() - 1
     }
 
     pub fn len(&self) -> usize {
@@ -143,79 +161,116 @@ impl InternedStringMap {
         self.count == 0
     }
 
-    /// Number of hash buckets currently allocated (the power-of-two table
-    /// size, C's `strt.size`). Exposed for the shrink-policy test, which
-    /// asserts the array grows under a flood and shrinks back toward 64 once
-    /// the interned strings are collected.
     pub fn bucket_count(&self) -> usize {
-        self.buckets.len()
+        self.slots.len()
     }
 
     #[inline]
     pub fn find(&self, bytes: &[u8], hash: u32) -> Option<GcRef<LuaString>> {
-        let bucket = &self.buckets[hash as usize & self.mask()];
-        bucket
-            .iter()
-            .find(|s| s.hash() == hash && s.as_bytes() == bytes)
-            .cloned()
+        let slots = &*self.slots;
+        let mask = slots.len() - 1;
+        let len_u8 = bytes.len() as u8;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = slots[idx];
+            let s = slot.s?;
+            if slot.hash == hash && slot.len == len_u8 && s.as_bytes() == bytes {
+                return Some(s);
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
-    /// C's `luaS_resize` growth rule: keep average chain length ~1.
     pub fn insert(&mut self, s: GcRef<LuaString>) {
-        if self.count >= self.buckets.len() {
-            self.resize(self.buckets.len() * 2);
+        let cap = self.slots.len();
+        let should_grow = if cap == 64 {
+            self.count >= 48
+        } else {
+            self.count * 2 >= cap
+        };
+        if should_grow {
+            self.resize(cap * 2);
         }
-        let m = self.mask();
-        self.buckets[s.hash() as usize & m].push(s);
-        self.count += 1;
+        let hash = s.hash();
+        let len_u8 = s.as_bytes().len() as u8;
+        let mask = self.mask();
+        let mut idx = (hash as usize) & mask;
+        loop {
+            if self.slots[idx].s.is_none() {
+                self.slots[idx] = InternSlot {
+                    hash,
+                    len: len_u8,
+                    s: Some(s),
+                };
+                self.count += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
     }
 
     fn resize(&mut self, new_len: usize) {
         let old = std::mem::replace(
-            &mut self.buckets,
-            (0..new_len).map(|_| Vec::new()).collect(),
+            &mut self.slots,
+            vec![InternSlot::EMPTY; new_len].into_boxed_slice(),
         );
-        let m = self.mask();
-        for bucket in old {
-            for s in bucket {
-                self.buckets[s.hash() as usize & m].push(s);
+        let mask = new_len - 1;
+        for slot in old.iter().copied() {
+            if slot.s.is_some() {
+                let mut idx = (slot.hash as usize) & mask;
+                while self.slots[idx].s.is_some() {
+                    idx = (idx + 1) & mask;
+                }
+                self.slots[idx] = slot;
             }
         }
     }
 
-    /// C's `luaS_resize` shrink path, driven by `lgc.c:checkSizes`
-    /// (`if (g->strt.nuse < g->strt.size / 4) luaS_resize(L, size/2)`).
-    /// Shrinks the bucket array when the live load factor falls below 25%
-    /// (`count * 4 < buckets.len()`), down to `next_power_of_two(count)`
-    /// floored at the initial 64 (C's `MINSTRTABSIZE`). The 4× gap is
-    /// hysteresis: a table at load factor just under 1.0 will not thrash,
-    /// since the next grow-then-shrink cycle needs the population to drop
-    /// fourfold first. Rehashing only relocates the surviving
-    /// `GcRef<LuaString>` entries by their cached `hash()`; it never derefs a
-    /// string, so it is safe to call from the post-mark/sweep GC hook AFTER
-    /// all dead entries have been removed (only live refs remain).
     pub fn shrink_if_sparse(&mut self) {
-        if self.count * 4 >= self.buckets.len() {
+        if self.count * 4 >= self.slots.len() {
             return;
         }
-        let target = self.count.next_power_of_two().max(64);
-        if target < self.buckets.len() {
+        let target = if self.count < 48 {
+            64
+        } else {
+            (self.count * 2).next_power_of_two()
+        };
+        if target < self.slots.len() {
             self.resize(target);
         }
     }
 
-    /// O(dead): removes one entry located by its cached hash + GC identity.
+    /// Removes one entry located by its cached hash + GC identity using
+    /// backward-shift deletion (reads only inline `hash` and `GcRef` pointer
+    /// identity, never dereferencing potentially-dead `LuaString` payloads).
     pub fn remove(&mut self, hash: u32, identity: usize) {
-        let m = self.mask();
-        let bucket = &mut self.buckets[hash as usize & m];
-        if let Some(pos) = bucket.iter().position(|s| s.identity() == identity) {
-            bucket.swap_remove(pos);
-            self.count -= 1;
+        let mask = self.mask();
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let Some(s) = self.slots[idx].s else {
+                return;
+            };
+            if self.slots[idx].hash == hash && s.identity() == identity {
+                break;
+            }
+            idx = (idx + 1) & mask;
         }
+        self.count -= 1;
+        let mut hole = idx;
+        let mut cur = (hole + 1) & mask;
+        while self.slots[cur].s.is_some() {
+            let home = (self.slots[cur].hash as usize) & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.slots[hole] = self.slots[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.slots[hole] = InternSlot::EMPTY;
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &GcRef<LuaString>> {
-        self.buckets.iter().flatten()
+        self.slots.iter().filter_map(|slot| slot.s.as_ref())
     }
 
     pub fn contains_key(&self, bytes: &[u8]) -> bool {
@@ -3455,11 +3510,9 @@ impl LuaState {
     /// Allocate a Lua-side closure (compiled function + upvalue slots).
     pub fn new_lclosure(&mut self, proto: GcRef<LuaProto>, nupvals: usize) -> GcRef<LuaClosureLua> {
         self.mark_gc_check_needed();
-        let mut upvals = Vec::with_capacity(nupvals);
-        for _ in 0..nupvals {
-            upvals.push(std::cell::Cell::new(self.new_upval_closed(LuaValue::Nil)));
-        }
-        let upvals = upvals.into_boxed_slice();
+        let upvals = lua_types::closure::UpvalSlots::from_fn(nupvals, |_| {
+            self.new_upval_closed(LuaValue::Nil)
+        });
         let cl = LuaClosureLua { proto, upvals };
         let extra = cl.buffer_bytes();
         GcRef::new_on_with_extra(&self.heap, cl, extra)
@@ -3592,17 +3645,15 @@ impl LuaState {
             .expect("push_closure: current frame is not a Lua closure");
         let child_proto = parent_cl.proto.p[proto_idx].clone();
         let nup = child_proto.upvalues.len();
-        let mut upvals: Vec<std::cell::Cell<GcRef<UpVal>>> = Vec::with_capacity(nup);
-        for i in 0..nup {
+        let upvals = lua_types::closure::UpvalSlots::from_fn(nup, |i| {
             let desc = &child_proto.upvalues[i];
-            let uv = if desc.instack {
+            if desc.instack {
                 let level = base + desc.idx as i32;
                 crate::func::find_upval(self, level)
             } else {
                 parent_cl.upval(desc.idx as usize)
-            };
-            upvals.push(std::cell::Cell::new(uv));
-        }
+            }
+        });
         // LUA_COMPAT closure caching (5.2/5.3 only): if the last closure built
         // from this proto captured the identical upvalues, reuse it so the two
         // compare `==` (C's `getcached`). 5.1 never cached; 5.4/5.5 removed it.
@@ -3613,7 +3664,7 @@ impl LuaState {
         if cache_enabled {
             if let Some(cached) = child_proto.cache.borrow().as_ref() {
                 if cached.upvals.len() == nup
-                    && (0..nup).all(|i| GcRef::ptr_eq(&cached.upvals[i].get(), &upvals[i].get()))
+                    && (0..nup).all(|i| GcRef::ptr_eq(&cached.upvals.get(i), &upvals.get(i)))
                 {
                     let reused = cached.clone();
                     self.set_at(ra, LuaValue::Function(LuaClosure::Lua(reused)));
@@ -3621,13 +3672,10 @@ impl LuaState {
                 }
             }
         }
-        // Upvals are pre-populated from the parent frame here, so this builds
-        // the closure directly rather than through `state.new_lclosure`,
-        // which would fill fresh Nil upvals and drop the captured bindings.
         self.mark_gc_check_needed();
         let cl = LuaClosureLua {
             proto: child_proto.clone(),
-            upvals: upvals.into_boxed_slice(),
+            upvals,
         };
         let extra = cl.buffer_bytes();
         let new_cl = GcRef::new_on_with_extra(&self.heap, cl, extra);
@@ -7782,6 +7830,45 @@ mod tests {
             shrunk_buckets < grown_buckets,
             "shrink must strictly reduce the bucket array"
         );
+    }
+
+    #[test]
+    fn interned_string_table_backward_shift_delete_preserves_probe_chains() {
+        let mut state = new_state().expect("state should initialize");
+        let _heap_guard = {
+            let g = state.global();
+            lua_gc::HeapGuard::push(&g.heap)
+        };
+
+        // Intern 300 strings, drop every even one, collect, and verify every odd
+        // surviving string is still found by InternedStringMap::find after
+        // backward-shift removals across colliding probe chains.
+        let root_tbl = state.new_table();
+        let _root_guard = state.external_root_value(LuaValue::Table(root_tbl));
+        let mut keep = Vec::new();
+        for i in 0..300usize {
+            let s = state
+                .intern_str(format!("probe-chain-{i:04}").as_bytes())
+                .expect("short string interns");
+            if i % 2 == 1 {
+                root_tbl
+                    .raw_set(&mut state, LuaValue::Int(i as i64), LuaValue::Str(s))
+                    .expect("raw_set succeeds");
+                keep.push((i, s));
+            }
+        }
+        state.gc().full_collect();
+
+        for (i, expected) in &keep {
+            let key = format!("probe-chain-{i:04}");
+            let found = state
+                .intern_str(key.as_bytes())
+                .expect("surviving string re-interns to same GcRef");
+            assert!(
+                GcRef::ptr_eq(&found, expected),
+                "probe chain broke for surviving string {key}"
+            );
+        }
     }
 
     #[test]

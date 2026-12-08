@@ -604,45 +604,122 @@ fn strip_fixed_trailing_zeros(s: &str) -> String {
     out
 }
 
+#[inline]
+fn push_u64_decimal(mut n: u64, out: &mut Vec<u8>) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    out.extend_from_slice(&tmp[i..]);
+}
+
+#[inline]
+fn push_i64_decimal(v: i64, out: &mut Vec<u8>) {
+    if v < 0 {
+        out.push(b'-');
+        push_u64_decimal(v.unsigned_abs(), out);
+    } else {
+        push_u64_decimal(v as u64, out);
+    }
+}
+
+/// Append the version-accurate Lua string representation of `val` (must be
+/// `Int` or `Float`) to `out` without allocating a GC `LuaString`.
+#[inline]
+pub fn append_number_bytes(val: &LuaValue, version: lua_types::LuaVersion, out: &mut Vec<u8>) {
+    use lua_types::LuaVersion;
+    let dual_model = !matches!(version, LuaVersion::V51 | LuaVersion::V52);
+    match *val {
+        LuaValue::Int(i) => push_i64_decimal(i, out),
+        LuaValue::Float(f) => {
+            if f.is_finite() {
+                if f == 0.0 {
+                    if f.is_sign_negative() {
+                        out.push(b'-');
+                    }
+                    out.push(b'0');
+                    if dual_model {
+                        out.extend_from_slice(b".0");
+                    }
+                    return;
+                }
+                let abs = f.abs();
+                if abs < 1e13 && f.trunc() == f {
+                    push_i64_decimal(f as i64, out);
+                    if dual_model {
+                        out.extend_from_slice(b".0");
+                    }
+                    return;
+                }
+                if (1e-4..1e9).contains(&abs) {
+                    let scaled = f * 10_000.0;
+                    if scaled.trunc() == scaled {
+                        let q = scaled as i64;
+                        if (q as f64) / 10_000.0 == f {
+                            if q < 0 {
+                                out.push(b'-');
+                            }
+                            let u = q.unsigned_abs();
+                            let int_part = u / 10_000;
+                            let mut frac = (u % 10_000) as u32;
+                            push_u64_decimal(int_part, out);
+                            if frac == 0 {
+                                if dual_model {
+                                    out.extend_from_slice(b".0");
+                                }
+                            } else {
+                                out.push(b'.');
+                                let mut fbuf = [b'0'; 4];
+                                fbuf[3] = b'0' + (frac % 10) as u8;
+                                frac /= 10;
+                                fbuf[2] = b'0' + (frac % 10) as u8;
+                                frac /= 10;
+                                fbuf[1] = b'0' + (frac % 10) as u8;
+                                frac /= 10;
+                                fbuf[0] = b'0' + frac as u8;
+                                let mut end = 4;
+                                while end > 1 && fbuf[end - 1] == b'0' {
+                                    end -= 1;
+                                }
+                                out.extend_from_slice(&fbuf[..end]);
+                            }
+                            return;
+                        }
+                    }
+                }
+            }
+            let bytes = if version == LuaVersion::V55 {
+                fmt_float_55(f)
+            } else {
+                fmt_g(f, 14)
+            };
+            let looks_like_int = bytes.iter().all(|&b| b == b'-' || b.is_ascii_digit());
+            out.extend_from_slice(&bytes);
+            if dual_model && looks_like_int {
+                out.extend_from_slice(b".0");
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Formats the numeric `LuaValue` `val` (must be Int or Float) into a byte
 /// buffer and returns it.
 ///
 pub(crate) fn number_to_str_buf(val: &LuaValue, version: lua_types::LuaVersion) -> Vec<u8> {
-    use lua_types::LuaVersion;
     debug_assert!(
         matches!(val, LuaValue::Int(_) | LuaValue::Float(_)),
         "number_to_str_buf: value is not a number"
     );
-
-    match val {
-        LuaValue::Int(i) => {
-            // Rust's default i64 Display formatting matches C's
-            // lua_integer2str (`%lld`) for all values in [i64::MIN, i64::MAX].
-            let s = format!("{}", i);
-            s.into_bytes()
-        }
-        LuaValue::Float(f) => {
-            // 5.5: shortest round-trip; 5.1-5.4: %.14g.
-            let mut bytes = if version == LuaVersion::V55 {
-                fmt_float_55(*f)
-            } else {
-                fmt_g(*f, 14)
-            };
-
-            // 5.3+ append ".0" to an integer-valued float so it reads back as a
-            // float (the int/float distinction). 5.1/5.2 are float-only and
-            // have no such distinction, so they print `5`, not `5.0`.
-            let dual_model = !matches!(version, LuaVersion::V51 | LuaVersion::V52);
-            let looks_like_int = bytes.iter().all(|&b| b == b'-' || b.is_ascii_digit());
-            if dual_model && looks_like_int {
-                bytes.push(b'.');
-                bytes.push(b'0');
-            }
-            bytes
-        }
-        // Unreachable — guarded by debug_assert above.
-        _ => Vec::new(),
-    }
+    let mut out = Vec::with_capacity(24);
+    append_number_bytes(val, version, &mut out);
+    out
 }
 
 /// Largest byte length of a base-10 `i64` rendering: `-9223372036854775808`.

@@ -693,14 +693,14 @@ pub(crate) fn find_local(
 pub fn get_local(state: &mut LuaState, ar: Option<&LuaDebug>, n: i32) -> Option<Vec<u8>> {
     if ar.is_none() {
         let top_val = state.peek_top();
-        if !matches!(top_val, LuaValue::Function(LuaClosure::Lua(_))) {
+        if !matches!(top_val, LuaValue::LuaFn(_)) {
             return None;
         }
         // Convert to an owned Vec<u8> inside the block so `cl` (and the
         // borrow through it) drop before we return.
         let name_owned: Option<Vec<u8>> = {
             let cl = match top_val {
-                LuaValue::Function(LuaClosure::Lua(ref cl)) => cl.clone(),
+                LuaValue::LuaFn(ref cl) => cl.clone(),
                 _ => unreachable!(),
             };
             get_local_name_from_closure(&cl, n, 0).map(|s| s.to_vec())
@@ -996,14 +996,12 @@ pub fn get_info(state: &mut LuaState, what: &[u8], ar: &mut LuaDebug) -> bool {
         let func_val = state.peek_at(state.top_idx() - 1).clone();
         state.pop_n(1);
         debug_assert!(
-            matches!(func_val, LuaValue::Function(_)),
+            matches!(func_val, LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)),
             "get_info: function expected"
         );
         let cl = match &func_val {
-            LuaValue::Function(LuaClosure::Lua(_) | LuaClosure::C(_)) => Some(match &func_val {
-                LuaValue::Function(c) => c.clone(),
-                _ => unreachable!(),
-            }),
+            LuaValue::LuaFn(f) => Some(LuaClosure::Lua(*f)),
+            LuaValue::CFn(f) => Some(LuaClosure::C(*f)),
             _ => None,
         };
         (cl, None, func_val, &what[1..])
@@ -1019,14 +1017,12 @@ pub fn get_info(state: &mut LuaState, what: &[u8], ar: &mut LuaDebug) -> bool {
         }
         let func_val = state.get_at(state.get_ci(ci_idx).func).clone();
         debug_assert!(
-            matches!(func_val, LuaValue::Function(_)),
+            matches!(func_val, LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)),
             "get_info: non-function at ci->func"
         );
         let cl = match &func_val {
-            LuaValue::Function(LuaClosure::Lua(_) | LuaClosure::C(_)) => Some(match &func_val {
-                LuaValue::Function(c) => c.clone(),
-                _ => unreachable!(),
-            }),
+            LuaValue::LuaFn(f) => Some(LuaClosure::Lua(*f)),
+            LuaValue::CFn(f) => Some(LuaClosure::C(*f)),
             _ => None,
         };
         (cl, Some(ci_idx), func_val, what)
@@ -1465,7 +1461,7 @@ fn get_upval_name(
 ) -> Option<&'static [u8]> {
     let proto = ci_lua_proto(ci, state);
     let lua_cl = match state.get_at(ci.func) {
-        LuaValue::Function(LuaClosure::Lua(cl)) => cl.clone(),
+        LuaValue::LuaFn(cl) => cl.clone(),
         _ => return None,
     };
     let current_thread = state.cached_thread_id;
@@ -1683,7 +1679,7 @@ fn obj_type_name_static(val: &LuaValue) -> &'static [u8] {
         LuaValue::Int(_) | LuaValue::Float(_) => b"number",
         LuaValue::Str(_) => b"string",
         LuaValue::Table(_) => b"table",
-        LuaValue::Function(_) => b"function",
+        LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => b"function",
         LuaValue::UserData(_) => b"userdata",
         LuaValue::LightUserData(_) => b"light userdata",
         LuaValue::Thread(_) => b"thread",
@@ -2041,7 +2037,7 @@ fn get_local_name_from_closure(cl: &LuaClosureLua, n: i32, pc: i32) -> Option<&[
 /// Callers deref through `GcRef<T>: Deref<Target=T>`.
 fn ci_lua_proto(ci: &CallInfo, state: &LuaState) -> GcRef<LuaProto> {
     match state.get_at(ci.func) {
-        LuaValue::Function(LuaClosure::Lua(cl)) => cl.proto.clone(),
+        LuaValue::LuaFn(cl) => cl.proto.clone(),
         _ => panic!("ci_lua_proto: call frame does not hold a Lua closure"),
     }
 }

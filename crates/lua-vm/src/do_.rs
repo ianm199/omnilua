@@ -10,7 +10,7 @@ use crate::{
     state::{CallInfoIdx, LuaState},
     vm,
 };
-use lua_types::closure::{LuaCFnPtr, LuaClosure};
+use lua_types::closure::LuaCFnPtr;
 use lua_types::tagmethod::TagMethod;
 use lua_types::StackIdx;
 use lua_types::{error::LuaError, status::LuaStatus, value::LuaValue};
@@ -887,13 +887,13 @@ pub(crate) fn pretailcall(
     loop {
         let func_val = state.get_at(func_idx).clone();
         match func_val {
-            LuaValue::Function(LuaClosure::C(ref cl)) => {
+            LuaValue::CFn(ref cl) => {
                 return precall_c(state, func_idx, LUA_MULTRET, cl.func, call_metamethods);
             }
-            LuaValue::Function(LuaClosure::LightC(f)) => {
+            LuaValue::LightCFn(f) => {
                 return precall_c(state, func_idx, LUA_MULTRET, f, call_metamethods);
             }
-            LuaValue::Function(LuaClosure::Lua(ref cl)) => {
+            LuaValue::LuaFn(ref cl) => {
                 let proto = cl.proto.clone();
                 let fsize = proto.maxstacksize as i32;
                 let nfixparams = proto.numparams as i32;
@@ -964,7 +964,7 @@ pub(crate) fn precall(
     nresults: i32,
 ) -> Result<Option<CallInfoIdx>, LuaError> {
     match &state.stack[func_idx.0 as usize].val {
-        LuaValue::Function(LuaClosure::Lua(cl)) => {
+        LuaValue::LuaFn(cl) => {
             let nfixparams = cl.proto.numparams as i32;
             let fsize = cl.proto.maxstacksize as i32;
             let narg = (state.top_idx().0 as i32 - func_idx.0 as i32) - 1;
@@ -982,12 +982,12 @@ pub(crate) fn precall(
             }
             Ok(Some(ci_idx))
         }
-        LuaValue::Function(LuaClosure::LightC(f)) => {
+        LuaValue::LightCFn(f) => {
             let f = *f;
             precall_c(state, func_idx, nresults, f, 0)?;
             Ok(None)
         }
-        LuaValue::Function(LuaClosure::C(cl)) => {
+        LuaValue::CFn(cl) => {
             let f = cl.func;
             precall_c(state, func_idx, nresults, f, 0)?;
             Ok(None)
@@ -1024,15 +1024,15 @@ fn precall_slow(
     loop {
         let func_val = state.get_at(func_idx).clone();
         match func_val {
-            LuaValue::Function(LuaClosure::C(ref cl)) => {
+            LuaValue::CFn(ref cl) => {
                 precall_c(state, func_idx, nresults, cl.func, call_metamethods)?;
                 return Ok(None);
             }
-            LuaValue::Function(LuaClosure::LightC(f)) => {
+            LuaValue::LightCFn(f) => {
                 precall_c(state, func_idx, nresults, f, call_metamethods)?;
                 return Ok(None);
             }
-            LuaValue::Function(LuaClosure::Lua(ref cl)) => {
+            LuaValue::LuaFn(ref cl) => {
                 let narg = (state.top_idx().0 as i32 - func_idx.0 as i32) - 1;
                 let nfixparams = cl.proto.numparams as i32;
                 let fsize = cl.proto.maxstacksize as i32;
@@ -1155,8 +1155,8 @@ pub(crate) fn call_known_c(
     n_results: i32,
 ) -> Result<bool, LuaError> {
     let cfunc = match &state.stack[func_idx.0 as usize].val {
-        LuaValue::Function(LuaClosure::C(cl)) => cl.func,
-        LuaValue::Function(LuaClosure::LightC(f)) => *f,
+        LuaValue::CFn(cl) => cl.func,
+        LuaValue::LightCFn(f) => *f,
         _ => return Ok(false),
     };
 
@@ -1724,7 +1724,7 @@ fn f_parser(state: &mut LuaState, p: &mut SParser) -> Result<(), LuaError> {
     // subsequent `pcall_k(state, 0, ...)` fails with "attempt to call a nil
     // value".
     state.check_stack(1)?;
-    state.push(LuaValue::Function(LuaClosure::Lua(cl)));
+    state.push(LuaValue::LuaFn(cl));
 
     Ok(())
 }

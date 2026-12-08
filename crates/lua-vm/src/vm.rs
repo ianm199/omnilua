@@ -1060,7 +1060,7 @@ pub(crate) fn finish_get(
             state.set_at(result_idx, LuaValue::Nil);
             return Ok(());
         }
-        if matches!(tm, LuaValue::Function(_)) {
+        if matches!(tm, LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)) {
             state.call_tm_res(tm, &t, &key, result_idx)?;
             return Ok(());
         }
@@ -1124,7 +1124,7 @@ pub(crate) fn finish_set(
                 });
             }
         }
-        if matches!(tm, LuaValue::Function(_)) {
+        if matches!(tm, LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)) {
             state.call_tm(tm, &t, &key, &val)?;
             return Ok(());
         }
@@ -1366,16 +1366,9 @@ pub(crate) fn equal_obj(
         (LuaValue::Int(i1), LuaValue::Int(i2)) => Ok(i1 == i2),
         (LuaValue::Float(f1), LuaValue::Float(f2)) => Ok(f1 == f2),
         (LuaValue::LightUserData(p1), LuaValue::LightUserData(p2)) => Ok(p1 == p2),
-        (LuaValue::Function(f1), LuaValue::Function(f2)) => {
-            use lua_types::closure::LuaClosure;
-            let same = match (f1, f2) {
-                (LuaClosure::Lua(a), LuaClosure::Lua(b)) => GcRef::ptr_eq(a, b),
-                (LuaClosure::C(a), LuaClosure::C(b)) => GcRef::ptr_eq(a, b),
-                (LuaClosure::LightC(a), LuaClosure::LightC(b)) => a == b,
-                _ => false,
-            };
-            Ok(same)
-        }
+        (LuaValue::LuaFn(a), LuaValue::LuaFn(b)) => Ok(GcRef::ptr_eq(a, b)),
+        (LuaValue::CFn(a), LuaValue::CFn(b)) => Ok(GcRef::ptr_eq(a, b)),
+        (LuaValue::LightCFn(a), LuaValue::LightCFn(b)) => Ok(a == b),
         (LuaValue::Str(s1), LuaValue::Str(s2)) => {
             //    luaS_eqlngstr for long strings (content eq).
             // In Rust, LuaString PartialEq handles both.
@@ -2855,7 +2848,7 @@ fn execute_inner<const HOOKED: bool>(
                 (ci_ref.func, ci_ref.saved_pc() as usize)
             };
             let mut cl = match &state.stack[func_idx.0 as usize].val {
-                LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) => *c,
+                LuaValue::LuaFn(c) => *c,
                 _ => {
                     return Err(LuaError::runtime(format_args!(
                         "internal: execute called on non-Lua frame"
@@ -3203,32 +3196,31 @@ fn execute_inner<const HOOKED: bool>(
                             reg_ref(base_ptr, i.arg_c())
                         };
                         let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
-                            match *reg_ref(base_ptr, b) {
-                                LuaValue::Int(n) => {
-                                    if tbl.try_update_nonnil_int(n, rc_ref) {
-                                        if rc_ref.is_collectable() {
-                                            let rc_v = rc_ref.load();
-                                            state.gc_table_barrier_back(&tbl, &rc_v);
-                                            refresh_base_ptr!();
-                                        }
-                                        true
-                                    } else {
-                                        false
+                            let key_ref = reg_ref(base_ptr, b);
+                            if let LuaValue::Int(n) = *key_ref {
+                                if tbl.try_update_nonnil_int(n, rc_ref) {
+                                    if rc_ref.is_collectable() {
+                                        let rc_v = rc_ref.load();
+                                        state.gc_table_barrier_back(&tbl, &rc_v);
+                                        refresh_base_ptr!();
                                     }
+                                    true
+                                } else {
+                                    false
                                 }
-                                LuaValue::Str(s) => {
-                                    if tbl.try_update_nonnil_short_str(&s, rc_ref) {
-                                        if rc_ref.is_collectable() {
-                                            let rc_v = rc_ref.load();
-                                            state.gc_table_barrier_back(&tbl, &rc_v);
-                                            refresh_base_ptr!();
-                                        }
-                                        true
-                                    } else {
-                                        false
+                            } else if let LuaValue::Str(s) = *key_ref {
+                                if tbl.try_update_nonnil_short_str(&s, rc_ref) {
+                                    if rc_ref.is_collectable() {
+                                        let rc_v = rc_ref.load();
+                                        state.gc_table_barrier_back(&tbl, &rc_v);
+                                        refresh_base_ptr!();
                                     }
+                                    true
+                                } else {
+                                    false
                                 }
-                                _ => false,
+                            } else {
+                                false
                             }
                         } else {
                             false
@@ -3375,94 +3367,73 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let imm = i.arg_s_c() as i64;
-                        match *reg_ref(base_ptr, b) {
-                            LuaValue::Int(iv1) => {
-                                let res = intop_add(iv1, imm);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            LuaValue::Float(nb) => {
-                                let res = nb + imm as f64;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            _ => {}
+                        let rb = reg_ref(base_ptr, b);
+                        if let LuaValue::Int(iv1) = *rb {
+                            let res = intop_add(iv1, imm);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let LuaValue::Float(nb) = *rb {
+                            let res = nb + imm as f64;
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(res);
                         }
                     }
                     // ── Arithmetic with K constant operand ─────────────────────
                     raw_op::ADDK => {
                         let a = i.arg_a();
                         let b = i.arg_b();
+                        let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        match (reg_ref(base_ptr, b), kv) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_add(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 + *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
-                                }
-                            }
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
+                            let res = intop_add(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 + f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(kv))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
                         }
                     }
                     raw_op::SUBK => {
                         let a = i.arg_a();
                         let b = i.arg_b();
+                        let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        match (reg_ref(base_ptr, b), kv) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_sub(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 - *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
-                                }
-                            }
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
+                            let res = intop_sub(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 - f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(kv))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
                         }
                     }
                     raw_op::MULK => {
                         let a = i.arg_a();
                         let b = i.arg_b();
+                        let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        match (reg_ref(base_ptr, b), kv) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_mul(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 * *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
-                                }
-                            }
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
+                            let res = intop_mul(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(kv))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
                         }
                     }
                     raw_op::MODK => {
@@ -3633,75 +3604,60 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        match (reg_ref(base_ptr, b), reg_ref(base_ptr, c)) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_add(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 + *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
-                                }
-                            }
+                        let rb = reg_ref(base_ptr, b);
+                        let rc = reg_ref(base_ptr, c);
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
+                            let res = intop_add(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 + f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(rc))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
                         }
                     }
                     raw_op::SUB => {
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        match (reg_ref(base_ptr, b), reg_ref(base_ptr, c)) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_sub(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 - *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
-                                }
-                            }
+                        let rb = reg_ref(base_ptr, b);
+                        let rc = reg_ref(base_ptr, c);
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
+                            let res = intop_sub(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 - f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(rc))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
                         }
                     }
                     raw_op::MUL => {
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        match (reg_ref(base_ptr, b), reg_ref(base_ptr, c)) {
-                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
-                                let res = intop_mul(*i1, *i2);
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                            }
-                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
-                                let res = *f1 * *f2;
-                                pc = pc.wrapping_add(1);
-                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
-                            }
-                            (v1, v2) => {
-                                if let (Some(n1), Some(n2)) =
-                                    (number_value_ref(v1), number_value_ref(v2))
-                                {
-                                    pc = pc.wrapping_add(1);
-                                    *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
-                                }
-                            }
+                        let rb = reg_ref(base_ptr, b);
+                        let rc = reg_ref(base_ptr, c);
+                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
+                            let res = intop_mul(i1, i2);
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
+                        } else if let (Some(n1), Some(n2)) =
+                            (number_value_ref(rb), number_value_ref(rc))
+                        {
+                            pc = pc.wrapping_add(1);
+                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
                         }
                     }
                     raw_op::MOD => {
@@ -4164,10 +4120,13 @@ fn execute_inner<const HOOKED: bool>(
                     // ── OP_EQI ────────────────────────────────────────────────
                     raw_op::EQI => {
                         let im = i.arg_s_b() as i64;
-                        let cond: bool = match *reg_ref(base_ptr, i.arg_a()) {
-                            LuaValue::Int(iv) => iv == im,
-                            LuaValue::Float(fv) => fv == im as f64,
-                            _ => false,
+                        let ra = reg_ref(base_ptr, i.arg_a());
+                        let cond: bool = if let LuaValue::Int(iv) = *ra {
+                            iv == im
+                        } else if let LuaValue::Float(fv) = *ra {
+                            fv == im as f64
+                        } else {
+                            false
                         };
                         if (cond as i32) != i.arg_k() {
                             pc = pc.wrapping_add(1);
@@ -4184,28 +4143,25 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::LTI => {
                         let a = i.arg_a();
                         let im = i.arg_s_b() as i64;
-                        let fast_cond = match *reg_ref(base_ptr, a) {
-                            LuaValue::Int(ia) => Some(ia < im),
-                            LuaValue::Float(fa) => Some(fa < im as f64),
-                            _ => None,
-                        };
-                        let cond = match fast_cond {
-                            Some(cond) => cond,
-                            None => {
-                                let pc_idx = pc_to_idx(pc, code_base!());
-                                let c = order_imm_slow(
-                                    state,
-                                    base + a,
-                                    pc_idx as u32,
-                                    ci,
-                                    i,
-                                    im,
-                                    false,
-                                    TagMethod::Lt,
-                                )?;
-                                reload_base!();
-                                c
-                            }
+                        let ra = reg_ref(base_ptr, a);
+                        let cond = if let LuaValue::Int(ia) = *ra {
+                            ia < im
+                        } else if let LuaValue::Float(fa) = *ra {
+                            fa < im as f64
+                        } else {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            let c = order_imm_slow(
+                                state,
+                                base + a,
+                                pc_idx as u32,
+                                ci,
+                                i,
+                                im,
+                                false,
+                                TagMethod::Lt,
+                            )?;
+                            reload_base!();
+                            c
                         };
                         if (cond as i32) != i.arg_k() {
                             pc = pc.wrapping_add(1);
@@ -4221,28 +4177,25 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::LEI => {
                         let a = i.arg_a();
                         let im = i.arg_s_b() as i64;
-                        let fast_cond = match *reg_ref(base_ptr, a) {
-                            LuaValue::Int(ia) => Some(ia <= im),
-                            LuaValue::Float(fa) => Some(fa <= im as f64),
-                            _ => None,
-                        };
-                        let cond = match fast_cond {
-                            Some(cond) => cond,
-                            None => {
-                                let pc_idx = pc_to_idx(pc, code_base!());
-                                let c = order_imm_slow(
-                                    state,
-                                    base + a,
-                                    pc_idx as u32,
-                                    ci,
-                                    i,
-                                    im,
-                                    false,
-                                    TagMethod::Le,
-                                )?;
-                                reload_base!();
-                                c
-                            }
+                        let ra = reg_ref(base_ptr, a);
+                        let cond = if let LuaValue::Int(ia) = *ra {
+                            ia <= im
+                        } else if let LuaValue::Float(fa) = *ra {
+                            fa <= im as f64
+                        } else {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            let c = order_imm_slow(
+                                state,
+                                base + a,
+                                pc_idx as u32,
+                                ci,
+                                i,
+                                im,
+                                false,
+                                TagMethod::Le,
+                            )?;
+                            reload_base!();
+                            c
                         };
                         if (cond as i32) != i.arg_k() {
                             pc = pc.wrapping_add(1);
@@ -4258,28 +4211,25 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::GTI => {
                         let a = i.arg_a();
                         let im = i.arg_s_b() as i64;
-                        let fast_cond = match *reg_ref(base_ptr, a) {
-                            LuaValue::Int(ia) => Some(ia > im),
-                            LuaValue::Float(fa) => Some(fa > im as f64),
-                            _ => None,
-                        };
-                        let cond = match fast_cond {
-                            Some(cond) => cond,
-                            None => {
-                                let pc_idx = pc_to_idx(pc, code_base!());
-                                let c = order_imm_slow(
-                                    state,
-                                    base + a,
-                                    pc_idx as u32,
-                                    ci,
-                                    i,
-                                    im,
-                                    true,
-                                    TagMethod::Lt,
-                                )?;
-                                reload_base!();
-                                c
-                            }
+                        let ra = reg_ref(base_ptr, a);
+                        let cond = if let LuaValue::Int(ia) = *ra {
+                            ia > im
+                        } else if let LuaValue::Float(fa) = *ra {
+                            fa > im as f64
+                        } else {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            let c = order_imm_slow(
+                                state,
+                                base + a,
+                                pc_idx as u32,
+                                ci,
+                                i,
+                                im,
+                                true,
+                                TagMethod::Lt,
+                            )?;
+                            reload_base!();
+                            c
                         };
                         if (cond as i32) != i.arg_k() {
                             pc = pc.wrapping_add(1);
@@ -4295,28 +4245,25 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::GEI => {
                         let a = i.arg_a();
                         let im = i.arg_s_b() as i64;
-                        let fast_cond = match *reg_ref(base_ptr, a) {
-                            LuaValue::Int(ia) => Some(ia >= im),
-                            LuaValue::Float(fa) => Some(fa >= im as f64),
-                            _ => None,
-                        };
-                        let cond = match fast_cond {
-                            Some(cond) => cond,
-                            None => {
-                                let pc_idx = pc_to_idx(pc, code_base!());
-                                let c = order_imm_slow(
-                                    state,
-                                    base + a,
-                                    pc_idx as u32,
-                                    ci,
-                                    i,
-                                    im,
-                                    true,
-                                    TagMethod::Le,
-                                )?;
-                                reload_base!();
-                                c
-                            }
+                        let ra = reg_ref(base_ptr, a);
+                        let cond = if let LuaValue::Int(ia) = *ra {
+                            ia >= im
+                        } else if let LuaValue::Float(fa) = *ra {
+                            fa >= im as f64
+                        } else {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            let c = order_imm_slow(
+                                state,
+                                base + a,
+                                pc_idx as u32,
+                                ci,
+                                i,
+                                im,
+                                true,
+                                TagMethod::Le,
+                            )?;
+                            reload_base!();
+                            c
                         };
                         if (cond as i32) != i.arg_k() {
                             pc = pc.wrapping_add(1);
@@ -4373,7 +4320,7 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let nresults = i.arg_c() as i32 - 1;
                         let callee_lua = if !HOOKED || state.hookmask == 0 {
-                            if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) =
+                            if let LuaValue::LuaFn(c) =
                                 *reg_ref(base_ptr, a)
                             {
                                 Some(c)
@@ -4607,7 +4554,7 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let tfor_55 = (state.vm_flags & VM_FLAG_TFOR_55) != 0;
                         if !HOOKED || state.hookmask == 0 {
-                            if let LuaValue::Function(lua_types::closure::LuaClosure::LightC(f)) =
+                            if let LuaValue::LightCFn(f) =
                                 *reg_ref(base_ptr, a)
                             {
                                 let is_ipairs = f == state.cached_ipairs_aux_id;
@@ -4753,7 +4700,7 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let v = reg_ref(base_ptr, i.arg_b()).load();
                         *reg_mut(base_ptr, a) = v;
-                        if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(callee_cl)) =
+                        if let LuaValue::LuaFn(callee_cl) =
                             v
                         {
                             let i2 = pc_read(pc);
@@ -4846,7 +4793,7 @@ fn execute_inner<const HOOKED: bool>(
                             None => {
                                 let v = uv.already_closed_value().load();
                                 *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) =
+                                if let LuaValue::LuaFn(c) =
                                     v
                                 {
                                     Some(c)
@@ -4857,7 +4804,7 @@ fn execute_inner<const HOOKED: bool>(
                             Some((thread_id, idx)) if thread_id == state.cached_thread_id => {
                                 let v = state.stack[idx.0 as usize].val.load();
                                 *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) =
+                                if let LuaValue::LuaFn(c) =
                                     v
                                 {
                                     Some(c)
@@ -4869,7 +4816,7 @@ fn execute_inner<const HOOKED: bool>(
                                 let v = state.upvalue_get(&cl, b);
                                 refresh_base_ptr!();
                                 *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(c)) =
+                                if let LuaValue::LuaFn(c) =
                                     v
                                 {
                                     Some(c)
@@ -5082,9 +5029,9 @@ fn execute_inner<const HOOKED: bool>(
                             false
                         };
                         if hit {
-                            if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(
+                            if let LuaValue::LuaFn(
                                 callee_cl,
-                            )) = *reg_ref(base_ptr, a)
+                            ) = *reg_ref(base_ptr, a)
                             {
                                 if raw_op == crate::verify::QOP_SELF_CALL {
                                     let i2 = pc_read(pc);
@@ -5256,7 +5203,7 @@ fn execute_inner<const HOOKED: bool>(
                     let prev_frame = &state.call_info[ret_prev.as_usize()];
                     let caller_func = prev_frame.func;
                     let caller_pc = prev_frame.saved_pc() as usize;
-                    if let LuaValue::Function(lua_types::closure::LuaClosure::Lua(caller_cl)) =
+                    if let LuaValue::LuaFn(caller_cl) =
                         state.stack[caller_func.0 as usize].val
                     {
                         debug_assert!(caller_cl.proto.is_verified_for(mode_bit));
@@ -5372,7 +5319,7 @@ fn tailcall_lua_fast(
     if b <= 0 {
         return None;
     }
-    let LuaValue::Function(lua_types::closure::LuaClosure::Lua(callee_cl)) =
+    let LuaValue::LuaFn(callee_cl) =
         state.stack[src_start].val
     else {
         return None;
@@ -5389,9 +5336,12 @@ fn tailcall_lua_fast(
     }
     let old_ci_top = state.call_info[ci.as_usize()].top;
     let dst_start = (base.0 - 1) as usize;
-    for k in 0..(b as usize) {
-        let v = state.stack[src_start + k].val.load();
-        state.stack[dst_start + k].val = v;
+    let count = b as usize;
+    let delta = src_start - dst_start;
+    let slice = &mut state.stack[dst_start..src_start + count];
+    for k in 0..count {
+        let v = slice[delta + k].val.load();
+        slice[k].val = v;
     }
     let live_top = base + narg;
     state.set_top_idx(live_top);

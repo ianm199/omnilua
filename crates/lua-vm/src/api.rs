@@ -69,7 +69,7 @@ fn is_valid_pseudo_index(state: &LuaState, idx: i32) -> bool {
     } else {
         let upval_n = (LUA_REGISTRYINDEX - idx) as usize;
         let func_val = state.get_at(ci.func);
-        if let LuaValue::Function(LuaClosure::C(ref ccl)) = func_val {
+        if let LuaValue::CFn(ref ccl) = func_val {
             let upvalues = ccl.upvalues.borrow();
             upval_n >= 1 && upval_n <= upvalues.len()
         } else {
@@ -137,7 +137,7 @@ fn index_to_value_slow(state: &LuaState, idx: i32) -> LuaValue {
         let upval_n = (LUA_REGISTRYINDEX - idx) as usize;
         debug_assert!(upval_n <= MAX_UPVAL as usize + 1, "upvalue index too large");
         let func_val = state.get_at(ci.func);
-        if let LuaValue::Function(LuaClosure::C(ref ccl)) = func_val {
+        if let LuaValue::CFn(ref ccl) = func_val {
             // C closure upvalue
             let upvalues = ccl.upvalues.borrow();
             if upval_n >= 1 && upval_n <= upvalues.len() {
@@ -354,7 +354,7 @@ pub fn copy(state: &mut LuaState, fromidx: i32, toidx: i32) {
         // Writing to a function upvalue pseudo-index
         let upval_n = (LUA_REGISTRYINDEX - toidx) as usize;
         let func_val = state.get_at(state.current_call_info().func);
-        if let LuaValue::Function(LuaClosure::C(ref ccl)) = func_val {
+        if let LuaValue::CFn(ref ccl) = func_val {
             let wrote = {
                 let mut upvalues = ccl.upvalues.borrow_mut();
                 if upval_n >= 1 && upval_n <= upvalues.len() {
@@ -969,7 +969,7 @@ impl LuaState {
 /// same address for the same value.
 pub fn value_identity_pointer(state: &LuaState, o: &LuaValue) -> Option<usize> {
     match o {
-        LuaValue::Function(LuaClosure::LightC(f)) => state
+        LuaValue::LightCFn(f) => state
             .global()
             .c_functions
             .get(*f)
@@ -978,8 +978,8 @@ pub fn value_identity_pointer(state: &LuaState, o: &LuaValue) -> Option<usize> {
         LuaValue::LightUserData(p) => Some(*p as usize),
         LuaValue::Str(s) => Some(GcRef::identity(s)),
         LuaValue::Table(t) => Some(GcRef::identity(t)),
-        LuaValue::Function(LuaClosure::Lua(f)) => Some(GcRef::identity(f)),
-        LuaValue::Function(LuaClosure::C(f)) => Some(GcRef::identity(f)),
+        LuaValue::LuaFn(f) => Some(GcRef::identity(f)),
+        LuaValue::CFn(f) => Some(GcRef::identity(f)),
         LuaValue::UserData(u) => Some(GcRef::identity(u)),
         LuaValue::Thread(t) => Some(GcRef::identity(t)),
         _ => None,
@@ -1049,7 +1049,7 @@ pub fn is_cfunction(state: &LuaState, idx: i32) -> bool {
     let o = index_to_value(state, idx);
     matches!(
         o,
-        LuaValue::Function(LuaClosure::LightC(_)) | LuaValue::Function(LuaClosure::C(_))
+        LuaValue::LightCFn(_) | LuaValue::CFn(_)
     )
 }
 
@@ -1189,8 +1189,8 @@ pub fn to_cfunction(
 ) -> Option<fn(&mut LuaState) -> Result<usize, LuaError>> {
     let o = index_to_value(state, idx);
     let cfn_idx = match o {
-        LuaValue::Function(LuaClosure::LightC(i)) => i,
-        LuaValue::Function(LuaClosure::C(ccl)) => ccl.func,
+        LuaValue::LightCFn(i) => i,
+        LuaValue::CFn(ccl) => ccl.func,
         _ => return None,
     };
     state.global().c_functions.get(cfn_idx).and_then(|c| c.as_bare())
@@ -1326,7 +1326,7 @@ pub fn push_cclosure(
 ) -> Result<(), LuaError> {
     let idx: lua_types::closure::LuaCFnPtr = state.register_c_function(f, n == 0);
     if n == 0 {
-        state.push(LuaValue::Function(LuaClosure::LightC(idx)));
+        state.push(LuaValue::LightCFn(idx));
     } else {
         debug_assert!(
             n > 0 && (n as u32) <= MAX_UPVAL as u32,
@@ -1348,7 +1348,7 @@ pub fn push_cclosure(
         if let LuaClosure::C(ccl) = &cl {
             ccl.account_buffer(ccl.buffer_bytes() as isize);
         }
-        state.push(LuaValue::Function(cl));
+        state.push(LuaValue::from_closure(cl));
         state.gc_pre_collect_clear();
         state.gc().check_step();
     }
@@ -1835,7 +1835,7 @@ fn run_pending_finalizers_limited(
             }
             None => LuaValue::Nil,
         };
-        if !matches!(gc_fn, LuaValue::Function(_)) {
+        if !matches!(gc_fn, LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)) {
             continue;
         }
         let saved_top = state.top_idx();
@@ -2168,7 +2168,7 @@ pub fn pcall_k(
     } else {
         let o = index_to_stack_idx(state, errfunc);
         debug_assert!(
-            matches!(state.get_at(o), LuaValue::Function(_)),
+            matches!(state.get_at(o), LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_)),
             "error handler must be a function"
         );
         o.0 as isize
@@ -2267,7 +2267,7 @@ pub fn load(
     if status == LuaStatus::Ok {
         let top = state.top_idx();
         let func_val = state.get_at(top - 1);
-        if let LuaValue::Function(LuaClosure::Lua(lcl)) = func_val {
+        if let LuaValue::LuaFn(lcl) = func_val {
             let inject_env = match state.global().lua_version {
                 lua_types::LuaVersion::V51 => first_upvalue_is_env(&lcl),
                 lua_types::LuaVersion::V52 => lcl.upvals.len() == 1,
@@ -2291,7 +2291,7 @@ pub fn dump(
 ) -> Result<bool, LuaError> {
     let top = state.top_idx();
     let o = state.get_at(top - 1);
-    if let LuaValue::Function(LuaClosure::Lua(ref lcl)) = o {
+    if let LuaValue::LuaFn(ref lcl) = o {
         crate::dump::dump(state, &lcl.proto, writer, strip)?;
         Ok(true)
     } else {
@@ -2691,7 +2691,7 @@ pub fn new_userdata_uv(
 // LuaString table (GC heap), not in static storage.
 fn aux_upvalue(state: &LuaState, fi: &LuaValue, n: i32) -> Option<(Vec<u8>, LuaValue)> {
     match fi {
-        LuaValue::Function(LuaClosure::C(ccl)) => {
+        LuaValue::CFn(ccl) => {
             let upvalues = ccl.upvalues.borrow();
             let nupvalues = upvalues.len() as i32;
             if n < 1 || n > nupvalues {
@@ -2699,7 +2699,7 @@ fn aux_upvalue(state: &LuaState, fi: &LuaValue, n: i32) -> Option<(Vec<u8>, LuaV
             }
             Some((Vec::new(), upvalues[(n - 1) as usize].clone()))
         }
-        LuaValue::Function(LuaClosure::Lua(lcl)) => {
+        LuaValue::LuaFn(lcl) => {
             let nupvalues = lcl.upvals.len() as i32;
             if n < 1 || n > nupvalues {
                 return None;
@@ -2741,10 +2741,10 @@ pub fn setup_value(state: &mut LuaState, funcindex: i32, n: i32) -> Option<Vec<u
     let (name, _) = aux_upvalue(state, &fi, n)?;
     let new_val = state.pop();
     match &fi {
-        LuaValue::Function(LuaClosure::Lua(lcl)) => {
+        LuaValue::LuaFn(lcl) => {
             state.upvalue_set(lcl, (n - 1) as usize, new_val).ok()?;
         }
-        LuaValue::Function(LuaClosure::C(ccl)) => {
+        LuaValue::CFn(ccl) => {
             let idx = (n - 1) as usize;
             {
                 let mut upvalues = ccl.upvalues.borrow_mut();
@@ -2765,10 +2765,10 @@ pub fn setup_value(state: &mut LuaState, funcindex: i32, n: i32) -> Option<Vec<u
 fn get_upval_ref_idx(state: &LuaState, fidx: i32, n: i32) -> Option<usize> {
     let fi = index_to_value(state, fidx);
     debug_assert!(
-        matches!(fi, LuaValue::Function(LuaClosure::Lua(_))),
+        matches!(fi, LuaValue::LuaFn(_)),
         "Lua function expected"
     );
-    if let LuaValue::Function(LuaClosure::Lua(ref lcl)) = fi {
+    if let LuaValue::LuaFn(ref lcl) = fi {
         let sizeupvalues = lcl.upvals.len() as i32;
         if n >= 1 && n <= sizeupvalues {
             Some((n - 1) as usize)
@@ -2784,12 +2784,12 @@ fn get_upval_ref_idx(state: &LuaState, fidx: i32, n: i32) -> Option<usize> {
 pub fn upvalue_id(state: &LuaState, fidx: i32, n: i32) -> Option<usize> {
     let fi = index_to_value(state, fidx);
     match &fi {
-        LuaValue::Function(LuaClosure::Lua(lcl)) => {
+        LuaValue::LuaFn(lcl) => {
             let idx = get_upval_ref_idx(state, fidx, n)?;
             // Return the identity of the UpVal GcRef
             Some(GcRef::identity(&lcl.upval(idx)))
         }
-        LuaValue::Function(LuaClosure::C(ccl)) => {
+        LuaValue::CFn(ccl) => {
             let upvalues = ccl.upvalues.borrow();
             if n >= 1 && n <= upvalues.len() as i32 {
                 // Returning the address of the upvalue slot isn't possible
@@ -2800,7 +2800,7 @@ pub fn upvalue_id(state: &LuaState, fidx: i32, n: i32) -> Option<usize> {
                 None
             }
         }
-        LuaValue::Function(LuaClosure::LightC(_)) => None,
+        LuaValue::LightCFn(_) => None,
         _ => {
             debug_assert!(false, "function expected");
             None
@@ -2820,7 +2820,7 @@ pub fn upvalue_join(state: &mut LuaState, fidx1: i32, n1: i32, fidx2: i32, n2: i
     };
     let f1 = index_to_value(state, fidx1);
     let f2 = index_to_value(state, fidx2);
-    if let (LuaValue::Function(LuaClosure::Lua(lcl1)), LuaValue::Function(LuaClosure::Lua(lcl2))) =
+    if let (LuaValue::LuaFn(lcl1), LuaValue::LuaFn(lcl2)) =
         (&f1, &f2)
     {
         let shared = lcl2.upval(idx2);

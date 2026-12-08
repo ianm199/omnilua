@@ -20,7 +20,7 @@
 //! 5.1/5.2 `'?'`/`'_G.'` arg-error function-name resolution.
 
 use crate::state_stub::{LuaState, LuaStateStubExt as _};
-use lua_types::{closure::LuaClosure, error::LuaError, value::LuaValue, LuaStatus, LuaType};
+use lua_types::{error::LuaError, value::LuaValue, LuaStatus, LuaType};
 
 // ── Module-level constants ────────────────────────────────────────────────────
 
@@ -849,7 +849,7 @@ fn fenv_env_upval_index(
 /// the common 5.1 case and the documented `LUA_ENVIRONINDEX` gap
 /// (specs/followup/5.1-fenv.md §4).
 fn fenv_read(state: &LuaState, func: &LuaValue) -> LuaValue {
-    if let LuaValue::Function(LuaClosure::Lua(lcl)) = func {
+    if let LuaValue::LuaFn(lcl) = func {
         if let Some(idx) = fenv_env_upval_index(lcl) {
             return state.upvalue_get(lcl, idx);
         }
@@ -891,7 +891,7 @@ fn fenv_set_closure_env(
 pub(crate) fn getfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> {
     let arg1 = state.value_at(1);
     let func = match &arg1 {
-        LuaValue::Function(_) => arg1.clone(),
+        LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => arg1.clone(),
         LuaValue::Nil => fenv_getfunc(state, 1)?,
         LuaValue::Float(_) | LuaValue::Int(_) => {
             let level = fenv_level(&arg1);
@@ -941,7 +941,7 @@ pub(crate) fn setfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> {
     }
 
     let func = match &arg1 {
-        LuaValue::Function(_) => arg1.clone(),
+        LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => arg1.clone(),
         LuaValue::Float(_) | LuaValue::Int(_) => {
             let level = fenv_level(&arg1);
             fenv_getfunc(state, level)?
@@ -954,7 +954,7 @@ pub(crate) fn setfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> {
     };
 
     match &func {
-        LuaValue::Function(LuaClosure::Lua(lcl)) => {
+        LuaValue::LuaFn(lcl) => {
             if let Some(idx) = fenv_env_upval_index(lcl) {
                 // Give the closure a PRIVATE environment: replace its `_ENV`
                 // upvalue *cell* with a fresh closed upvalue holding `new_env`.
@@ -1002,7 +1002,7 @@ pub(crate) fn set_func_env_at_level(
     new_env: LuaValue,
 ) -> Result<(), LuaError> {
     let func = fenv_getfunc(state, level)?;
-    if let LuaValue::Function(LuaClosure::Lua(lcl)) = &func {
+    if let LuaValue::LuaFn(lcl) = &func {
         if let Some(idx) = fenv_env_upval_index(lcl) {
             let uv = state.new_upval_closed(new_env);
             lcl.set_upval(idx, uv);
@@ -1034,7 +1034,7 @@ pub(crate) fn debug_getfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> 
     }
     let obj = state.value_at(1);
     match &obj {
-        LuaValue::Function(_) => {
+        LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => {
             let env = fenv_read(state, &obj);
             state.push(env);
         }
@@ -1065,7 +1065,7 @@ pub(crate) fn debug_setfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> 
     let new_env = state.value_at(2);
     let obj = state.value_at(1);
     match &obj {
-        LuaValue::Function(LuaClosure::Lua(lcl)) => {
+        LuaValue::LuaFn(lcl) => {
             if let Some(idx) = fenv_env_upval_index(lcl) {
                 let uv = state.new_upval_closed(new_env);
                 lcl.set_upval(idx, uv);
@@ -1081,7 +1081,7 @@ pub(crate) fn debug_setfenv_fn(state: &mut LuaState) -> Result<usize, LuaError> 
             // `getfenv(0)` resolve through (closure.lua@5.1).
             state.v51_set_thread_lgt(th.id, new_env);
         }
-        LuaValue::Function(_) => {
+        LuaValue::CFn(_) | LuaValue::LightCFn(_) => {
             return Err(
                 state.where_error(1, b"'setfenv' cannot change environment of given object")
             );
@@ -1266,7 +1266,7 @@ pub(crate) fn ipairs_fn(state: &mut LuaState) -> Result<usize, LuaError> {
                 id
             }
         };
-        state.push(LuaValue::Function(lua_types::LuaClosure::LightC(id)));
+        state.push(LuaValue::LightCFn(id));
     } else {
         state.check_arg_any(1)?;
         let cached = state.global().ipairs_aux_id;
@@ -1278,7 +1278,7 @@ pub(crate) fn ipairs_fn(state: &mut LuaState) -> Result<usize, LuaError> {
                 id
             }
         };
-        state.push(LuaValue::Function(lua_types::LuaClosure::LightC(id)));
+        state.push(LuaValue::LightCFn(id));
     }
     state.push_copy(1)?;
     state.push(LuaValue::Int(0));

@@ -15,7 +15,7 @@
 
 use lua_types::{
     arith::ArithOp,
-    closure::{LuaCFnPtr, LuaClosure},
+    closure::LuaCFnPtr,
     error::LuaError,
     gc::GcRef,
     string::LuaString,
@@ -787,7 +787,7 @@ impl LuaStateStubExt for LuaState {
 
     fn push_c_function(&mut self, f: lua_CFunction) -> Result<(), LuaError> {
         let idx: LuaCFnPtr = self.register_c_function(f, true);
-        self.push(LuaValue::Function(LuaClosure::LightC(idx)));
+        self.push(LuaValue::LightCFn(idx));
         Ok(())
     }
 

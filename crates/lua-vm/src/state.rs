@@ -979,9 +979,9 @@ impl LuaValueExt for LuaValue {
             LuaValue::Str(_) => 0x14,
             LuaValue::LightUserData(_) => 0x02,
             LuaValue::Table(_) => 0x05,
-            LuaValue::Function(LuaClosure::Lua(_)) => 0x06,
-            LuaValue::Function(LuaClosure::LightC(_)) => 0x16,
-            LuaValue::Function(LuaClosure::C(_)) => 0x26,
+            LuaValue::LuaFn(_) => 0x06,
+            LuaValue::LightCFn(_) => 0x16,
+            LuaValue::CFn(_) => 0x26,
             LuaValue::UserData(_) => 0x07,
             LuaValue::Thread(_) => 0x08,
         }
@@ -3351,7 +3351,7 @@ impl LuaState {
     ) -> Option<GcRef<lua_types::closure::LuaLClosure>> {
         let func_idx = self.call_info[idx.as_usize()].func;
         match self.stack.get(func_idx.0 as usize).map(|slot| slot.val) {
-            Some(LuaValue::Function(lua_types::closure::LuaClosure::Lua(cl))) => Some(cl),
+            Some(LuaValue::LuaFn(cl)) => Some(cl),
             _ => None,
         }
     }
@@ -3693,7 +3693,7 @@ impl LuaState {
                     && (0..nup).all(|i| GcRef::ptr_eq(&cached.upvals.get(i), &upvals.get(i)))
                 {
                     let reused = cached.clone();
-                    self.set_at(ra, LuaValue::Function(LuaClosure::Lua(reused)));
+                    self.set_at(ra, LuaValue::LuaFn(reused));
                     return Ok(());
                 }
             }
@@ -3708,7 +3708,7 @@ impl LuaState {
         if cache_enabled {
             *child_proto.cache.borrow_mut() = Some(new_cl.clone());
         }
-        self.set_at(ra, LuaValue::Function(LuaClosure::Lua(new_cl)));
+        self.set_at(ra, LuaValue::LuaFn(new_cl));
         Ok(())
     }
     pub fn new_tbc_upval(&mut self, idx: StackIdx) -> Result<(), LuaError> {
@@ -4722,10 +4722,10 @@ fn barrier_lua_value<P>(
     match child {
         LuaValue::Str(c) => barrier_gc_child(heap, parent, *c, generational, kind),
         LuaValue::Table(c) => barrier_gc_child(heap, parent, *c, generational, kind),
-        LuaValue::Function(LuaClosure::Lua(c)) => {
+        LuaValue::LuaFn(c) => {
             barrier_gc_child(heap, parent, *c, generational, kind)
         }
-        LuaValue::Function(LuaClosure::C(c)) => {
+        LuaValue::CFn(c) => {
             barrier_gc_child(heap, parent, *c, generational, kind)
         }
         LuaValue::UserData(c) => barrier_gc_child(heap, parent, *c, generational, kind),
@@ -4735,7 +4735,7 @@ fn barrier_lua_value<P>(
         | LuaValue::Int(_)
         | LuaValue::Float(_)
         | LuaValue::LightUserData(_)
-        | LuaValue::Function(LuaClosure::LightC(_)) => {}
+        | LuaValue::LightCFn(_) => {}
     }
 }
 
@@ -4799,10 +4799,10 @@ fn barrier_any(
         match v {
             LuaValue::Str(p) => barrier_child_any(heap, *p, child, generational, kind),
             LuaValue::Table(p) => barrier_child_any(heap, *p, child, generational, kind),
-            LuaValue::Function(LuaClosure::Lua(p)) => {
+            LuaValue::LuaFn(p) => {
                 barrier_child_any(heap, *p, child, generational, kind)
             }
-            LuaValue::Function(LuaClosure::C(p)) => {
+            LuaValue::CFn(p) => {
                 barrier_child_any(heap, *p, child, generational, kind)
             }
             LuaValue::UserData(p) => barrier_child_any(heap, *p, child, generational, kind),
@@ -4812,7 +4812,7 @@ fn barrier_any(
             | LuaValue::Int(_)
             | LuaValue::Float(_)
             | LuaValue::LightUserData(_)
-            | LuaValue::Function(LuaClosure::LightC(_)) => {}
+            | LuaValue::LightCFn(_) => {}
         }
     } else if let Some(p) = parent.downcast_ref::<GcRef<LuaString>>() {
         barrier_child_any(heap, p.clone(), child, generational, kind);
@@ -4993,8 +4993,8 @@ fn lua_value_marked_or_old(marker: &lua_gc::Marker, value: &LuaValue) -> bool {
     match value {
         LuaValue::Str(v) => marker.is_marked_or_old(v.0),
         LuaValue::Table(v) => marker.is_marked_or_old(v.0),
-        LuaValue::Function(LuaClosure::Lua(v)) => marker.is_marked_or_old(v.0),
-        LuaValue::Function(LuaClosure::C(v)) => marker.is_marked_or_old(v.0),
+        LuaValue::LuaFn(v) => marker.is_marked_or_old(v.0),
+        LuaValue::CFn(v) => marker.is_marked_or_old(v.0),
         LuaValue::UserData(v) => marker.is_marked_or_old(v.0),
         LuaValue::Thread(v) => marker.is_marked_or_old(v.0),
         LuaValue::Nil
@@ -5002,7 +5002,7 @@ fn lua_value_marked_or_old(marker: &lua_gc::Marker, value: &LuaValue) -> bool {
         | LuaValue::Int(_)
         | LuaValue::Float(_)
         | LuaValue::LightUserData(_)
-        | LuaValue::Function(LuaClosure::LightC(_)) => true,
+        | LuaValue::LightCFn(_) => true,
     }
 }
 
@@ -7199,7 +7199,7 @@ mod tests {
             LuaClosure::LightC(i) => i,
             _ => panic!("n==0 must yield LightC"),
         };
-        state.push(LuaValue::Function(cl));
+        state.push(LuaValue::from_closure(cl));
         let ptr = crate::api::to_pointer(&state, -1).expect("LightC must have a pointer");
         assert!(
             ptr > u16::MAX as usize,
@@ -7223,7 +7223,7 @@ mod tests {
         let cl = state
             .new_c_closure(test_noop_cclosure, 0)
             .expect("light C function");
-        state.push(LuaValue::Function(cl));
+        state.push(LuaValue::from_closure(cl));
         let f = crate::api::to_cfunction(&state, -1).expect("to_cfunction must resolve");
         assert_eq!(f as usize, test_noop_cclosure as usize);
 
@@ -7981,11 +7981,11 @@ mod tests {
         }
         crate::api::push_cclosure(&mut state, test_noop_cclosure, nupvalues as i32)
             .expect("C closure creation should succeed");
-        let LuaValue::Function(LuaClosure::C(ccl)) = state.get_at(state.top_idx() - 1) else {
+        let LuaValue::CFn(ccl) = state.get_at(state.top_idx() - 1) else {
             panic!("expected heavy C closure");
         };
         let expected_payload = ccl.buffer_bytes();
-        let key = state.external_root_value(LuaValue::Function(LuaClosure::C(ccl)));
+        let key = state.external_root_value(LuaValue::CFn(ccl));
         state.pop_n(1);
         let allocated_bytes = state.global().heap.bytes_used();
         assert!(
@@ -8024,7 +8024,7 @@ mod tests {
 
         let closure = state.new_lclosure(proto, 16);
         let expected_closure_payload = closure.buffer_bytes();
-        let key = state.external_root_value(LuaValue::Function(LuaClosure::Lua(closure)));
+        let key = state.external_root_value(LuaValue::LuaFn(closure));
         let allocated_bytes = state.global().heap.bytes_used();
         assert!(
             allocated_bytes >= expected_proto_payload + expected_closure_payload,
@@ -8280,7 +8280,7 @@ mod tests {
 
         let proto = state.new_proto();
         let closure = state.new_lclosure(proto, 1);
-        let closure_key = state.external_root_value(LuaValue::Function(LuaClosure::Lua(closure)));
+        let closure_key = state.external_root_value(LuaValue::LuaFn(closure));
         state.gc().change_mode(GcKind::Generational);
         let uv = closure.upval(0);
         assert_eq!(uv.0.age(), lua_gc::GcAge::Old);
@@ -8307,7 +8307,7 @@ mod tests {
         state.push(LuaValue::Table(first));
         crate::api::push_cclosure(&mut state, test_noop_cclosure, 1)
             .expect("C closure creation should succeed");
-        let LuaValue::Function(LuaClosure::C(ccl)) = state.get_at(state.top_idx() - 1) else {
+        let LuaValue::CFn(ccl) = state.get_at(state.top_idx() - 1) else {
             panic!("expected heavy C closure");
         };
 
@@ -8335,10 +8335,10 @@ mod tests {
         state.push(LuaValue::Nil);
         crate::api::push_cclosure(&mut state, test_noop_cclosure, 1)
             .expect("C closure creation should succeed");
-        let LuaValue::Function(LuaClosure::C(ccl)) = state.get_at(state.top_idx() - 1) else {
+        let LuaValue::CFn(ccl) = state.get_at(state.top_idx() - 1) else {
             panic!("expected heavy C closure");
         };
-        let closure_key = state.external_root_value(LuaValue::Function(LuaClosure::C(ccl)));
+        let closure_key = state.external_root_value(LuaValue::CFn(ccl));
 
         state.gc().change_mode(GcKind::Generational);
         assert_eq!(ccl.0.age(), lua_gc::GcAge::Old);
@@ -8363,7 +8363,7 @@ mod tests {
 
         let proto = state.new_proto();
         let closure = state.new_lclosure(proto, 1);
-        let closure_key = state.external_root_value(LuaValue::Function(LuaClosure::Lua(closure)));
+        let closure_key = state.external_root_value(LuaValue::LuaFn(closure));
         state.gc().change_mode(GcKind::Generational);
         assert_eq!(closure.0.age(), lua_gc::GcAge::Old);
 

@@ -25,7 +25,7 @@
 use std::cell::Cell;
 use std::cell::{RefCell, UnsafeCell};
 
-use crate::closure::{LuaCClosure, LuaCFnPtr, LuaClosure, LuaLClosure};
+use crate::closure::{LuaCClosure, LuaCFnPtr, LuaLClosure};
 use crate::error::LuaError;
 use crate::gc::GcRef;
 use crate::string::LuaString;
@@ -174,9 +174,9 @@ fn pack_key(k: &LuaValue) -> (u8, RawPayload) {
             RawPayload { s },
         ),
         LuaValue::Table(t) => (TAG_TABLE, RawPayload { t }),
-        LuaValue::Function(LuaClosure::Lua(lua_fn)) => (TAG_LUA_FN, RawPayload { lua_fn }),
-        LuaValue::Function(LuaClosure::C(c_fn)) => (TAG_C_FN, RawPayload { c_fn }),
-        LuaValue::Function(LuaClosure::LightC(light_c)) => (TAG_LIGHT_C, RawPayload { light_c }),
+        LuaValue::LuaFn(lua_fn) => (TAG_LUA_FN, RawPayload { lua_fn }),
+        LuaValue::CFn(c_fn) => (TAG_C_FN, RawPayload { c_fn }),
+        LuaValue::LightCFn(light_c) => (TAG_LIGHT_C, RawPayload { light_c }),
         LuaValue::UserData(ud) => (TAG_USERDATA, RawPayload { ud }),
         LuaValue::LightUserData(lud) => (TAG_LIGHT_UD, RawPayload { lud }),
         LuaValue::Thread(th) => (TAG_THREAD, RawPayload { th }),
@@ -197,12 +197,12 @@ fn unpack_value(tag: u8, payload: RawPayload) -> LuaValue {
             TAG_BOOL => LuaValue::Bool(payload.b),
             TAG_INT => LuaValue::Int(payload.i),
             TAG_FLOAT => LuaValue::Float(payload.f),
-            TAG_LIGHT_C => LuaValue::Function(LuaClosure::LightC(payload.light_c)),
+            TAG_LIGHT_C => LuaValue::LightCFn(payload.light_c),
             TAG_LIGHT_UD => LuaValue::LightUserData(payload.lud),
             TAG_SHORT_STR | TAG_LONG_STR => LuaValue::Str(payload.s),
             TAG_TABLE => LuaValue::Table(payload.t),
-            TAG_LUA_FN => LuaValue::Function(LuaClosure::Lua(payload.lua_fn)),
-            TAG_C_FN => LuaValue::Function(LuaClosure::C(payload.c_fn)),
+            TAG_LUA_FN => LuaValue::LuaFn(payload.lua_fn),
+            TAG_C_FN => LuaValue::CFn(payload.c_fn),
             TAG_USERDATA => LuaValue::UserData(payload.ud),
             TAG_THREAD => LuaValue::Thread(payload.th),
             _ => unreachable!(),
@@ -718,7 +718,7 @@ impl TableInner {
                 let h = (*p as usize as u32) as usize;
                 self.hashmod_idx(h)
             }
-            LuaValue::Function(LuaClosure::LightC(f)) => {
+            LuaValue::LightCFn(f) => {
                 let h = (*f as u32) as usize;
                 self.hashmod_idx(h)
             }
@@ -726,11 +726,11 @@ impl TableInner {
                 let h = (GcRef::identity(t) as u32) as usize;
                 self.hashmod_idx(h)
             }
-            LuaValue::Function(LuaClosure::Lua(cl)) => {
+            LuaValue::LuaFn(cl) => {
                 let h = (GcRef::identity(cl) as u32) as usize;
                 self.hashmod_idx(h)
             }
-            LuaValue::Function(LuaClosure::C(cl)) => {
+            LuaValue::CFn(cl) => {
                 let h = (GcRef::identity(cl) as u32) as usize;
                 self.hashmod_idx(h)
             }
@@ -768,8 +768,8 @@ impl TableInner {
             LuaValue::Int(ni) => matches!(k1, LuaValue::Int(ki) if ki == ni),
             LuaValue::Float(nf) => matches!(k1, LuaValue::Float(kf) if kf == nf),
             LuaValue::LightUserData(np) => matches!(k1, LuaValue::LightUserData(kp) if kp == np),
-            LuaValue::Function(LuaClosure::LightC(nf)) => {
-                matches!(k1, LuaValue::Function(LuaClosure::LightC(kf)) if kf == nf)
+            LuaValue::LightCFn(nf) => {
+                matches!(k1, LuaValue::LightCFn(kf) if kf == nf)
             }
             LuaValue::Str(ns) if ns.is_long() => {
                 if let LuaValue::Str(ks) = k1 {
@@ -786,10 +786,10 @@ impl TableInner {
         match (a, b) {
             (LuaValue::Str(sa), LuaValue::Str(sb)) => GcRef::ptr_eq(sa, sb),
             (LuaValue::Table(ta), LuaValue::Table(tb)) => GcRef::ptr_eq(ta, tb),
-            (LuaValue::Function(LuaClosure::Lua(fa)), LuaValue::Function(LuaClosure::Lua(fb))) => {
+            (LuaValue::LuaFn(fa), LuaValue::LuaFn(fb)) => {
                 GcRef::ptr_eq(fa, fb)
             }
-            (LuaValue::Function(LuaClosure::C(fa)), LuaValue::Function(LuaClosure::C(fb))) => {
+            (LuaValue::CFn(fa), LuaValue::CFn(fb)) => {
                 GcRef::ptr_eq(fa, fb)
             }
             (LuaValue::UserData(ua), LuaValue::UserData(ub)) => GcRef::ptr_eq(ua, ub),
@@ -3149,9 +3149,9 @@ fn gc_identity_bits(v: &LuaValue) -> Option<usize> {
         LuaValue::Table(x) => Some(x.identity()),
         LuaValue::UserData(x) => Some(x.identity()),
         LuaValue::Thread(x) => Some(x.identity()),
-        LuaValue::Function(LuaClosure::Lua(x)) => Some(x.identity()),
-        LuaValue::Function(LuaClosure::C(x)) => Some(x.identity()),
-        LuaValue::Function(LuaClosure::LightC(_))
+        LuaValue::LuaFn(x) => Some(x.identity()),
+        LuaValue::CFn(x) => Some(x.identity()),
+        LuaValue::LightCFn(_)
         | LuaValue::Nil
         | LuaValue::Bool(_)
         | LuaValue::Int(_)
@@ -3165,12 +3165,10 @@ fn collectable_identity(v: &LuaValue) -> Option<usize> {
         LuaValue::Table(t) => Some(t.identity()),
         LuaValue::UserData(u) => Some(u.identity()),
         LuaValue::Thread(th) => Some(th.identity()),
-        LuaValue::Function(c) => match c {
-            LuaClosure::Lua(x) => Some(x.identity()),
-            LuaClosure::C(x) => Some(x.identity()),
-            LuaClosure::LightC(_) => None,
-        },
-        LuaValue::Str(_)
+        LuaValue::LuaFn(x) => Some(x.identity()),
+        LuaValue::CFn(x) => Some(x.identity()),
+        LuaValue::LightCFn(_)
+        | LuaValue::Str(_)
         | LuaValue::Nil
         | LuaValue::Bool(_)
         | LuaValue::Int(_)

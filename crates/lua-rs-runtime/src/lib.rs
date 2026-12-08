@@ -111,7 +111,7 @@ use std::rc::Rc;
 
 use lua_stdlib::auxlib::load_buffer;
 use lua_stdlib::init::open_libs;
-use lua_types::closure::{LuaCClosure as RawLuaCClosure, LuaClosure as RawLuaClosure, LuaLClosure};
+use lua_types::closure::{LuaCClosure as RawLuaCClosure, LuaLClosure};
 use lua_types::gc::GcRef;
 use lua_types::string::LuaString as RawLuaString;
 use lua_types::userdata::LuaUserData as RawLuaUserData;
@@ -1373,10 +1373,10 @@ impl Lua {
                         Rc::new(RustCallbackCell { function: callable }) as Rc<dyn Any>,
                     )),
                 });
-                RawLuaValue::Function(RawLuaClosure::C(GcRef::new(RawLuaCClosure {
+                RawLuaValue::CFn(GcRef::new(RawLuaCClosure {
                     func: idx,
                     upvalues: RefCell::new(vec![RawLuaValue::UserData(callback_payload)]),
-                })))
+                }))
             });
             let key = state.external_root_value(raw);
             state.gc_pre_collect_clear();
@@ -2169,9 +2169,11 @@ impl Value {
             RawLuaValue::Table(v) => Value::Table(Table {
                 root: lua.root_raw_in_state(state, RawLuaValue::Table(v)),
             }),
-            RawLuaValue::Function(v) => Value::Function(Function {
-                root: lua.root_raw_in_state(state, RawLuaValue::Function(v)),
-            }),
+            v @ (RawLuaValue::LuaFn(_) | RawLuaValue::CFn(_) | RawLuaValue::LightCFn(_)) => {
+                Value::Function(Function {
+                    root: lua.root_raw_in_state(state, v),
+                })
+            }
             RawLuaValue::UserData(v) => {
                 let host_value = v.host_value();
                 Value::UserData(AnyUserData {
@@ -3901,7 +3903,7 @@ where
 fn rust_callback_trampoline(state: &mut LuaState) -> std::result::Result<usize, LuaError> {
     let func_idx = state.current_call_info().func;
     let callback = match state.get_at(func_idx) {
-        RawLuaValue::Function(RawLuaClosure::C(closure)) => {
+        RawLuaValue::CFn(closure) => {
             let upvalues = closure.upvalues.borrow();
             let Some(RawLuaValue::UserData(userdata)) = upvalues.first() else {
                 return Err(LuaError::runtime(format_args!(

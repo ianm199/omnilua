@@ -14,7 +14,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::process::ExitCode;
 
-use lua_types::closure::{LuaClosure, LuaLClosure};
+use lua_types::closure::LuaLClosure;
 use lua_types::error::{LuaError, LuaExit, LuaThreadClose};
 use lua_types::filehandle::LuaFileHandle;
 use lua_types::gc::GcRef;
@@ -1090,8 +1090,8 @@ fn testc_gc_age(value: LuaValue) -> Option<lua_gc::GcAge> {
     match value {
         LuaValue::Str(v) => Some(v.0.age()),
         LuaValue::Table(v) => Some(v.0.age()),
-        LuaValue::Function(LuaClosure::Lua(v)) => Some(v.0.age()),
-        LuaValue::Function(LuaClosure::C(v)) => Some(v.0.age()),
+        LuaValue::LuaFn(v) => Some(v.0.age()),
+        LuaValue::CFn(v) => Some(v.0.age()),
         LuaValue::UserData(v) => Some(v.0.age()),
         LuaValue::Thread(v) => Some(v.0.age()),
         LuaValue::Nil
@@ -1099,7 +1099,7 @@ fn testc_gc_age(value: LuaValue) -> Option<lua_gc::GcAge> {
         | LuaValue::Int(_)
         | LuaValue::Float(_)
         | LuaValue::LightUserData(_)
-        | LuaValue::Function(LuaClosure::LightC(_)) => None,
+        | LuaValue::LightCFn(_) => None,
     }
 }
 
@@ -1107,8 +1107,8 @@ fn testc_gc_color(value: LuaValue) -> Option<lua_gc::Color> {
     match value {
         LuaValue::Str(v) => Some(v.0.color()),
         LuaValue::Table(v) => Some(v.0.color()),
-        LuaValue::Function(LuaClosure::Lua(v)) => Some(v.0.color()),
-        LuaValue::Function(LuaClosure::C(v)) => Some(v.0.color()),
+        LuaValue::LuaFn(v) => Some(v.0.color()),
+        LuaValue::CFn(v) => Some(v.0.color()),
         LuaValue::UserData(v) => Some(v.0.color()),
         LuaValue::Thread(v) => Some(v.0.color()),
         LuaValue::Nil
@@ -1116,7 +1116,7 @@ fn testc_gc_color(value: LuaValue) -> Option<lua_gc::Color> {
         | LuaValue::Int(_)
         | LuaValue::Float(_)
         | LuaValue::LightUserData(_)
-        | LuaValue::Function(LuaClosure::LightC(_)) => None,
+        | LuaValue::LightCFn(_) => None,
     }
 }
 

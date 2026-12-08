@@ -1755,8 +1755,8 @@ fn finish_write_err(
 }
 
 /// Fast path for `io.write`/`file:write` when every argument from `first_arg`
-/// onward is already a `LuaValue::Str`. Coalesces small multi-arg writes into
-/// a stack buffer to avoid per-argument heap allocations and output locks.
+/// onward is a `Str`, `Int`, or `Float`. Coalesces small writes into a single
+/// buffer without interning GC strings or allocating per-argument `Vec<u8>`s.
 fn try_g_write_strings(
     state: &mut LuaState,
     p_rc: &Rc<RefCell<LStream>>,
@@ -1770,39 +1770,59 @@ fn try_g_write_strings(
     }
     let slice = &state.stack[start..top];
     let mut total_len: usize = 0;
+    let mut has_numbers = false;
     for slot in slice {
         match slot.val {
             LuaValue::Str(s) => total_len = total_len.saturating_add(s.len()),
+            LuaValue::Int(_) | LuaValue::Float(_) => {
+                has_numbers = true;
+                total_len = total_len.saturating_add(24);
+            }
             _ => return None,
         }
     }
     let mut total: usize = 0;
-    let write_err: Option<io::Error> = {
+    let write_err: Option<io::Error> = if !has_numbers && total_len <= 256 {
         let mut p = p_rc.borrow_mut();
         let fh = p.file.as_mut().expect("open stream has no file handle");
-        if total_len <= 256 {
-            let mut stack_buf = [0u8; 256];
-            let mut pos = 0usize;
-            for slot in slice {
-                if let LuaValue::Str(s) = slot.val {
-                    let b = s.as_bytes();
-                    stack_buf[pos..pos + b.len()].copy_from_slice(b);
-                    pos += b.len();
-                }
+        let mut stack_buf = [0u8; 256];
+        let mut pos = 0usize;
+        for slot in slice {
+            if let LuaValue::Str(s) = slot.val {
+                let b = s.as_bytes();
+                stack_buf[pos..pos + b.len()].copy_from_slice(b);
+                pos += b.len();
             }
-            write_all_bytes(fh.as_mut(), &stack_buf[..pos], &mut total)
-        } else {
-            let mut err = None;
-            for slot in slice {
-                if let LuaValue::Str(s) = slot.val {
-                    if let Some(e) = write_all_bytes(fh.as_mut(), s.as_bytes(), &mut total) {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            err
         }
+        write_all_bytes(fh.as_mut(), &stack_buf[..pos], &mut total)
+    } else if !has_numbers {
+        let mut p = p_rc.borrow_mut();
+        let fh = p.file.as_mut().expect("open stream has no file handle");
+        let mut err = None;
+        for slot in slice {
+            if let LuaValue::Str(s) = slot.val {
+                if let Some(e) = write_all_bytes(fh.as_mut(), s.as_bytes(), &mut total) {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        err
+    } else {
+        let version = state.global().lua_version;
+        let mut buf = Vec::with_capacity(total_len.min(512));
+        for slot in slice {
+            match slot.val {
+                LuaValue::Str(s) => buf.extend_from_slice(s.as_bytes()),
+                v @ (LuaValue::Int(_) | LuaValue::Float(_)) => {
+                    lua_vm::object::append_number_bytes(&v, version, &mut buf);
+                }
+                _ => unreachable!(),
+            }
+        }
+        let mut p = p_rc.borrow_mut();
+        let fh = p.file.as_mut().expect("open stream has no file handle");
+        write_all_bytes(fh.as_mut(), &buf, &mut total)
     };
     match write_err {
         None => Some(Ok(None)),

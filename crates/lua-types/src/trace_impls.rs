@@ -47,10 +47,12 @@ impl Trace for LuaValue {
             | LuaValue::Bool(_)
             | LuaValue::Int(_)
             | LuaValue::Float(_)
-            | LuaValue::LightUserData(_) => {}
+            | LuaValue::LightUserData(_)
+            | LuaValue::LightCFn(_) => {}
             LuaValue::Str(s) => s.trace(m),
             LuaValue::Table(t) => t.trace(m),
-            LuaValue::Function(c) => c.trace(m),
+            LuaValue::LuaFn(f) => f.trace(m),
+            LuaValue::CFn(f) => f.trace(m),
             LuaValue::UserData(u) => {
                 u.trace(m);
             }

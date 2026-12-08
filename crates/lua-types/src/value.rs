@@ -1,6 +1,6 @@
 //! `LuaValue` — the tagged-union value type. PORT_STRATEGY §3.2.
 
-use crate::closure::LuaClosure;
+use crate::closure::{LuaCClosure, LuaCFnPtr, LuaClosure, LuaLClosure};
 use crate::gc::GcRef;
 use crate::string::LuaString;
 use crate::userdata::LuaUserData;
@@ -54,21 +54,57 @@ fn load_words(v: &LuaValue) -> LuaValue {
 }
 
 /// The dynamically-typed Lua value. Replaces C's `TValue`.
+///
+/// Function variants are flattened directly onto `LuaValue` so `rustc` assigns
+/// contiguous 0..11 discriminants with zero niche-normalization overhead on
+/// `match` and `is_collectable`. `#[repr(u64)]` ensures tag writes are 8-byte
+/// stores matching `load_words`'s 8-byte tag load (avoiding x86 STLI stalls).
+/// Non-collectable variants occupy `0..=5` and collectable variants occupy `6..=11`.
 #[derive(Debug, Clone, Copy)]
+#[repr(u64)]
 pub enum LuaValue {
-    Nil,
-    Bool(bool),
-    Int(i64),
-    Float(f64),
-    Str(GcRef<LuaString>),
-    Table(GcRef<LuaTable>),
-    Function(LuaClosure),
-    UserData(GcRef<LuaUserData>),
-    LightUserData(*mut c_void),
-    Thread(GcRef<LuaThread>),
+    Nil = 0,
+    Bool(bool) = 1,
+    Int(i64) = 2,
+    Float(f64) = 3,
+    LightUserData(*mut c_void) = 4,
+    LightCFn(LuaCFnPtr) = 5,
+    Str(GcRef<LuaString>) = 6,
+    Table(GcRef<LuaTable>) = 7,
+    LuaFn(GcRef<LuaLClosure>) = 8,
+    CFn(GcRef<LuaCClosure>) = 9,
+    UserData(GcRef<LuaUserData>) = 10,
+    Thread(GcRef<LuaThread>) = 11,
 }
 
 impl LuaValue {
+    #[inline(always)]
+    pub fn from_closure(c: LuaClosure) -> Self {
+        match c {
+            LuaClosure::Lua(f) => LuaValue::LuaFn(f),
+            LuaClosure::C(f) => LuaValue::CFn(f),
+            LuaClosure::LightC(f) => LuaValue::LightCFn(f),
+        }
+    }
+
+    #[inline(always)]
+    pub fn as_closure(&self) -> Option<LuaClosure> {
+        match *self {
+            LuaValue::LuaFn(f) => Some(LuaClosure::Lua(f)),
+            LuaValue::CFn(f) => Some(LuaClosure::C(f)),
+            LuaValue::LightCFn(f) => Some(LuaClosure::LightC(f)),
+            _ => None,
+        }
+    }
+
+    #[inline(always)]
+    pub fn is_function(&self) -> bool {
+        matches!(
+            self,
+            LuaValue::LightCFn(_) | LuaValue::LuaFn(_) | LuaValue::CFn(_)
+        )
+    }
+
     /// Copies the value, reading its tag word and payload word separately.
     ///
     /// A plain copy compiles to one 16-byte load. Writing a fresh value
@@ -91,7 +127,7 @@ impl LuaValue {
             LuaValue::Float(_) => Number,
             LuaValue::Str(_) => String,
             LuaValue::Table(_) => Table,
-            LuaValue::Function(_) => Function,
+            LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => Function,
             LuaValue::UserData(_) => UserData,
             LuaValue::LightUserData(_) => LightUserData,
             LuaValue::Thread(_) => Thread,
@@ -106,7 +142,7 @@ impl LuaValue {
             LuaValue::Float(_) => "number",
             LuaValue::Str(_) => "string",
             LuaValue::Table(_) => "table",
-            LuaValue::Function(_) => "function",
+            LuaValue::LuaFn(_) | LuaValue::CFn(_) | LuaValue::LightCFn(_) => "function",
             LuaValue::UserData(_) => "userdata",
             LuaValue::LightUserData(_) => "userdata",
             LuaValue::Thread(_) => "thread",
@@ -122,14 +158,16 @@ impl LuaValue {
     pub fn is_truthy(&self) -> bool {
         !self.is_falsy()
     }
+    #[inline(always)]
     pub fn is_collectable(&self) -> bool {
-        matches!(
+        !matches!(
             self,
-            LuaValue::Str(_)
-                | LuaValue::Table(_)
-                | LuaValue::Function(_)
-                | LuaValue::UserData(_)
-                | LuaValue::Thread(_)
+            LuaValue::Nil
+                | LuaValue::Bool(_)
+                | LuaValue::Int(_)
+                | LuaValue::Float(_)
+                | LuaValue::LightUserData(_)
+                | LuaValue::LightCFn(_)
         )
     }
 
@@ -176,7 +214,9 @@ impl PartialEq for LuaValue {
                 GcRef::ptr_eq(a, b) || (a.hash() == b.hash() && a.as_bytes() == b.as_bytes())
             }
             (LuaValue::Table(a), LuaValue::Table(b)) => GcRef::ptr_eq(a, b),
-            (LuaValue::Function(a), LuaValue::Function(b)) => closure_eq(a, b),
+            (LuaValue::LuaFn(a), LuaValue::LuaFn(b)) => GcRef::ptr_eq(a, b),
+            (LuaValue::CFn(a), LuaValue::CFn(b)) => GcRef::ptr_eq(a, b),
+            (LuaValue::LightCFn(a), LuaValue::LightCFn(b)) => a == b,
             (LuaValue::UserData(a), LuaValue::UserData(b)) => GcRef::ptr_eq(a, b),
             (LuaValue::LightUserData(a), LuaValue::LightUserData(b)) => a == b,
             (LuaValue::Thread(a), LuaValue::Thread(b)) => GcRef::ptr_eq(a, b),
@@ -191,18 +231,6 @@ pub enum F2Imod {
     Floor,
     Ceil,
     Round,
-}
-
-// LuaTable now lives in `crate::table` as the canonical array+hash
-// implementation. The variant signature stays `LuaValue::Table(GcRef<LuaTable>)`.
-
-fn closure_eq(a: &LuaClosure, b: &LuaClosure) -> bool {
-    match (a, b) {
-        (LuaClosure::Lua(x), LuaClosure::Lua(y)) => GcRef::ptr_eq(x, y),
-        (LuaClosure::C(x), LuaClosure::C(y)) => GcRef::ptr_eq(x, y),
-        (LuaClosure::LightC(x), LuaClosure::LightC(y)) => x == y,
-        _ => false,
-    }
 }
 
 /// Identity of a Lua thread (coroutine).

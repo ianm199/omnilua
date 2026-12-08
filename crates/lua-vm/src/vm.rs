@@ -3433,6 +3433,10 @@ fn execute_inner<const HOOKED: bool>(
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Int(res);
                         } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
+                            if !HOOKED {
+                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                            }
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
                         } else if let (Some(n1), Some(n2)) =
@@ -3617,6 +3621,10 @@ fn execute_inner<const HOOKED: bool>(
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Int(res);
                         } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            if !HOOKED {
+                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                            }
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Float(f1 + f2);
                         } else if let (Some(n1), Some(n2)) =
@@ -3637,6 +3645,10 @@ fn execute_inner<const HOOKED: bool>(
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Int(res);
                         } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            if !HOOKED {
+                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                            }
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Float(f1 - f2);
                         } else if let (Some(n1), Some(n2)) =
@@ -3657,6 +3669,10 @@ fn execute_inner<const HOOKED: bool>(
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Int(res);
                         } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
+                            if !HOOKED {
+                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                            }
                             pc = pc.wrapping_add(1);
                             *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
                         } else if let (Some(n1), Some(n2)) =
@@ -4325,19 +4341,25 @@ fn execute_inner<const HOOKED: bool>(
                         let ra = base + a;
                         let b = i.arg_b();
                         let nresults = i.arg_c() as i32 - 1;
-                        let callee_lua = if !HOOKED || state.hookmask == 0 {
-                            if let LuaValue::LuaFn(c) =
-                                *reg_ref(base_ptr, a)
-                            {
-                                Some(c)
-                            } else {
-                                None
+                        if !HOOKED || state.hookmask == 0 {
+                            if let LuaValue::LuaFn(callee_cl) = *reg_ref(base_ptr, a) {
+                                break 'call_handoff (callee_cl, ra, b, nresults);
                             }
-                        } else {
-                            None
-                        };
-                        if let Some(callee_cl) = callee_lua {
-                            break 'call_handoff (callee_cl, ra, b, nresults);
+                            if let LuaValue::LightCFn(f) = *reg_ref(base_ptr, a) {
+                                let pc_idx = pc_to_idx(pc, code_base!());
+                                state.set_ci_savedpc(ci, pc_idx as u32);
+                                if b != 0 {
+                                    let new_top = ra + b;
+                                    debug_assert!((new_top.0 as usize) <= state.stack.len());
+                                    state.set_top_idx(new_top);
+                                }
+                                crate::do_::precall_c(state, ra, nresults, f, 0)?;
+                                if HOOKED && state.hookmask != 0 {
+                                    state.refresh_vm_trap(ci);
+                                }
+                                reload_base!();
+                                continue 'dispatch;
+                            }
                         }
                         let pc_idx = pc_to_idx(pc, code_base!());
                         state.set_ci_savedpc(ci, pc_idx as u32);
@@ -4473,7 +4495,7 @@ fn execute_inner<const HOOKED: bool>(
                             let prev = frame
                                 .previous
                                 .expect("RETURN1: returning frame has no previous CallInfo");
-                            if nres == 1 {
+                            if nres == 1 || nres < 0 {
                                 let v = reg_ref(base_ptr, i.arg_a()).load();
                                 *reg_mut(base_ptr.wrapping_sub(1), 0) = v;
                                 state.ci = prev;
@@ -4486,7 +4508,7 @@ fn execute_inner<const HOOKED: bool>(
                                 *reg_mut(base_ptr.wrapping_sub(1), 0) = v;
                                 state.ci = prev;
                                 state.top = base;
-                                for _ in 1..nres.max(0) {
+                                for _ in 1..nres {
                                     state.push(LuaValue::Nil);
                                 }
                             }
@@ -5577,6 +5599,62 @@ fn tailcall_c_fast(
         state.refresh_vm_trap(ci);
     }
     Ok(TailcallC::Done)
+}
+
+#[cold]
+#[inline(never)]
+fn quicken_float_arith(
+    proto: &GcRef<lua_types::proto::LuaProto>,
+    pc_idx: usize,
+    mode_bit: u8,
+) {
+    let Some(cells) = proto.exec_code_cells(mode_bit) else {
+        return;
+    };
+    let inst = cells[pc_idx].get();
+    let op = inst.raw() & 0x7F;
+    match op {
+        raw_op::ADD => {
+            cells[pc_idx].set(Instruction::new(
+                (inst.raw() & !0x7F) | crate::verify::QOP_ADD_FF,
+            ));
+        }
+        raw_op::SUB => {
+            cells[pc_idx].set(Instruction::new(
+                (inst.raw() & !0x7F) | crate::verify::QOP_SUB_FF,
+            ));
+        }
+        raw_op::MULK => {
+            cells[pc_idx].set(Instruction::new(
+                (inst.raw() & !0x7F) | crate::verify::QOP_MULK_FF,
+            ));
+        }
+        raw_op::MUL => {
+            let cleared = inst.raw() & !(0x7F | (1 << 15));
+            if inst.test_k() && pc_idx + 2 < cells.len() {
+                let i2 = cells[pc_idx + 2].get();
+                let op2 = i2.raw() & 0x7F;
+                if op2 == raw_op::ADD || op2 == crate::verify::QOP_ADD_FF {
+                    cells[pc_idx]
+                        .set(Instruction::new(cleared | crate::verify::QOP_MUL_ADD_FF));
+                    cells[pc_idx + 2].set(Instruction::new(
+                        (i2.raw() & !0x7F) | crate::verify::QOP_ADD_FF,
+                    ));
+                    return;
+                }
+                if op2 == raw_op::SUB || op2 == crate::verify::QOP_SUB_FF {
+                    cells[pc_idx]
+                        .set(Instruction::new(cleared | crate::verify::QOP_MUL_SUB_FF));
+                    cells[pc_idx + 2].set(Instruction::new(
+                        (i2.raw() & !0x7F) | crate::verify::QOP_SUB_FF,
+                    ));
+                    return;
+                }
+            }
+            cells[pc_idx].set(Instruction::new(cleared | crate::verify::QOP_MUL_FF));
+        }
+        _ => {}
+    }
 }
 
 #[cold]

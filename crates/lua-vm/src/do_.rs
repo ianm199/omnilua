@@ -745,7 +745,7 @@ fn call_c_hook(state: &mut LuaState, func_idx: StackIdx) -> Result<(), LuaError>
 /// Kept out of line: every call site, including the interpreter loop, carries
 /// one call instruction per C call instead of a copy of this body.
 #[inline(never)]
-fn precall_c(
+pub(crate) fn precall_c(
     state: &mut LuaState,
     func_idx: StackIdx,
     nresults: i32,

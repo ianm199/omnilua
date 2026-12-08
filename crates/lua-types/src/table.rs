@@ -1092,13 +1092,6 @@ impl TableInner {
         Ok(())
     }
 
-    fn reinsert(&mut self, old_nodes: Vec<(LuaValue, LuaValue)>) -> Result<(), LuaError> {
-        for (k, v) in old_nodes {
-            self.set(&k, v)?;
-        }
-        Ok(())
-    }
-
     /// Resize the table to new array and hash sizes.
     fn resize(&mut self, new_asize: u32, nhsize: u32) -> Result<(), LuaError> {
         let old_asize = self.set_limit_to_size();
@@ -1144,15 +1137,16 @@ impl TableInner {
         std::mem::swap(&mut self.lastfree, &mut new_hash_lastfree);
         self.alimit = new_asize;
 
-        let old_hash_entries: Vec<(LuaValue, LuaValue)> = new_hash_node
-            .iter()
-            .filter(|n| !n.val_is_nil())
-            .map(|n| (n.key_value(), n.value()))
-            .collect();
+        for n in new_hash_node.iter() {
+            if !n.val_is_nil() {
+                let k = n.key_value();
+                let v = n.value();
+                self.set(&k, v)?;
+            }
+        }
         if !new_hash_node.is_empty() {
             recycle_node_slice(new_hash_node, new_hash_lsize);
         }
-        self.reinsert(old_hash_entries)?;
 
         Ok(())
     }

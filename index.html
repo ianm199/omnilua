@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>omniLua — Lua 5.1–5.5 in Rust</title>
-  <meta name="description" content="One pure-Rust runtime for Lua 5.1–5.5 — standalone, embedded in Rust, or in the browser. No C dependency, no unsafe FFI. Passes the official PUC-Rio suites; runs stock LuaRocks. Try five Luas side by side, in-page.">
+  <meta name="description" content="One pure-Rust runtime for Lua 5.1–5.5 at parity with reference C Lua 5.4.7 — standalone, embedded in Rust, or in the browser. No C dependency, no unsafe FFI. Passes the official PUC-Rio suites; runs stock LuaRocks.">
   <meta property="og:title" content="omniLua — Lua 5.1–5.5 in Rust">
-  <meta property="og:description" content="One pure-Rust runtime for Lua 5.1–5.5: standalone, embedded, or in the browser. No C dependency. Run one snippet across all five versions, live.">
+  <meta property="og:description" content="One pure-Rust runtime for Lua 5.1–5.5 at parity with reference C Lua 5.4.7: standalone, embedded, or in the browser. No C dependency. Run one snippet across all five versions, live.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ianm199.github.io/omnilua/">
   <meta property="og:image" content="https://ianm199.github.io/omnilua/assets/og.png">
@@ -210,12 +210,13 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
         <h2>Performance</h2>
         <span class="sec-rule"></span>
       </div>
-      <p class="sec-intro">Competitive with reference C, tracked per commit. It's an interpreter, not a JIT.</p>
+      <p class="sec-intro">At parity with reference C Lua 5.4.7 across unmodified third-party benchmarks, tracked per commit. Pure portable Rust interpreter — no JIT, no PGO.</p>
 
       <div class="stats">
-        <div class="stat"><div class="s-num">1.37<span class="x">×</span></div><div class="s-lbl">wall-time geomean<br>vs reference C</div></div>
-        <div class="stat win"><div class="s-num">0.42<span class="x">×</span></div><div class="s-lbl">fastest workload<br>2.4× faster than C</div></div>
-        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety cost<br>bounds checks + guards</div></div>
+        <div class="stat win"><div class="s-num">0.995<span class="x">×</span></div><div class="s-lbl">27 third-party benchmarks<br>0.985× AWFY · 1.006× CLBG</div></div>
+        <div class="stat win"><div class="s-num">15<span class="x">/27</span></div><div class="s-lbl">at or faster than C<br>median 1.000× · no JIT</div></div>
+        <div class="stat win"><div class="s-num">0.65<span class="x">×</span></div><div class="s-lbl">fastest external workload<br>Storage · 1.5× faster than C</div></div>
+        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety cost<br>zero unsafe in VM loop</div></div>
       </div>
 
       <div class="hero-cta" style="margin-top:32px">
@@ -267,7 +268,7 @@ lua.load(<span style="color:var(--good)">r#"print(greet("omniLua"))"#</span>).ex
         <a href="https://docs.rs/omnilua">docs.rs ↗</a>
         <a href="./performance.html">Performance</a>
       </div>
-      <p class="fineprint">omniLua is an interpreter, about 1.38× reference-C wall time (1.22× with PGO). For LuaJIT speed, use <a href="https://github.com/mlua-rs/mlua">mlua</a>.</p>
+      <p class="fineprint">omniLua is a pure-Rust interpreter at parity with reference C Lua 5.4.7 (0.995× geomean across 27 unmodified third-party benchmarks). For LuaJIT speed, use <a href="https://github.com/mlua-rs/mlua">mlua</a>.</p>
       <p class="colophon">omniLua is a port of <a href="https://www.lua.org/">Lua</a>, created by Roberto Ierusalimschy, Luiz Henrique de Figueiredo, and Waldemar Celes at PUC-Rio. Lua and this port are both distributed under the MIT license. <em>Set in Fraunces, Spectral &amp; IBM&nbsp;Plex&nbsp;Mono.</em></p>
     </div>
   </footer>

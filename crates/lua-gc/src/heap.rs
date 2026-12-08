@@ -3484,11 +3484,10 @@ impl Heap {
         let mut visited_old = 0usize;
         let mut freed_count = 0usize;
         let mut freed_bytes_local = 0usize;
-        loop {
-            let prev_cell = unsafe { prev_next_ptr.as_ref() };
-            let Some(ptr) = prev_cell.get() else {
-                break;
-            };
+        let mut prev_cell = unsafe { prev_next_ptr.as_ref() };
+        let mut cur = prev_cell.get();
+        let mut prev_dirty = false;
+        while let Some(ptr) = cur {
             let ptr_addr = ptr.as_ptr() as *const () as usize;
             if ptr_addr == limit_addr {
                 break;
@@ -3507,13 +3506,18 @@ impl Heap {
             }
             let color = header.color.get();
             if color.is_white() && !age.is_old() {
-                prev_cell.set(next);
+                cur = next;
+                prev_dirty = true;
                 let size = header.size();
                 freed_bytes_local += size;
                 freed_count += 1;
                 self.remove_allocation_token(ptr_addr);
                 self.release_box(ptr);
                 continue;
+            }
+            if prev_dirty {
+                prev_cell.set(Some(ptr));
+                prev_dirty = false;
             }
 
             if !color.is_white() {
@@ -3530,6 +3534,11 @@ impl Heap {
                 Self::push_next_revisit(next_revisit, header, ptr, next_age);
             }
             prev_next_ptr = NonNull::from(&header.next);
+            prev_cell = &header.next;
+            cur = next;
+        }
+        if prev_dirty {
+            prev_cell.set(cur);
         }
         if freed_count > 0 {
             self.objects

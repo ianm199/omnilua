@@ -35,6 +35,7 @@ function masthead() {
       <a href="../index.html#use-cases">Use cases</a>
       <a href="./index.html">Docs</a>
       <a href="../performance.html">Performance</a>
+      <a href="../blog/">Blog</a>
       <a class="cta" href="https://github.com/ianm199/omnilua">GitHub ↗</a>
     </nav>
   </div>`;
@@ -68,6 +69,7 @@ function footer() {
   f.innerHTML = `<div class="frame">
     <div class="flinks">
       <a href="../index.html">Home</a>
+      <a href="../blog/">Blog</a>
       <a href="https://github.com/ianm199/omnilua">GitHub ↗</a>
       <a href="https://crates.io/crates/omnilua">crates.io ↗</a>
       <a href="https://www.npmjs.com/package/omnilua">npm ↗</a>

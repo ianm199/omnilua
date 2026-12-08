@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>omniLua — blog</title>
+  <meta name="description" content="Engineering notes from omniLua: interpreter design, benchmarks against reference C Lua, and multi-version Lua compatibility in pure Rust.">
+  <meta property="og:title" content="omniLua — blog">
+  <meta property="og:description" content="Engineering notes from omniLua: interpreter design, benchmarks against reference C Lua, and multi-version Lua compatibility in pure Rust.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ianm199.github.io/omnilua/blog/">
+  <meta property="og:image" content="https://ianm199.github.io/omnilua/assets/og.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23f4efe4'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='19' font-style='italic' font-weight='700' fill='%23221c15' text-anchor='middle'%3Eo%3Ctspan fill='%23b3411f'%3EL%3C/tspan%3E%3C/text%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,400..700;1,9..144,400..600&family=Spectral:ital,wght@0,400;0,500;0,600;1,400&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="../styles.css">
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame">
+      <a class="wordmark" href="../index.html">omniLua</a>
+      <nav class="mast-nav">
+        <a href="../index.html#playground">Playground</a>
+        <a href="../index.html#why">Why omniLua</a>
+        <a href="../index.html#use-cases">Use cases</a>
+        <a href="../guide/">Docs</a>
+        <a href="../performance.html">Performance</a>
+        <a href="./index.html" style="color:var(--ink)">Blog</a>
+        <a class="cta" href="https://github.com/ianm199/omnilua">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="frame" id="top">
+    <section class="blog-hero">
+      <h1 class="rise">Engineering <em>notes</em></h1>
+      <p class="sub rise d1">Interpreter internals, measurements against reference C Lua, and implementation write-ups from omniLua.</p>
+    </section>
+
+    <section style="padding-top:0;border-top:0">
+      <div class="blog-list rise d2">
+        <article class="blog-entry">
+          <div class="be-meta">
+            <div>December 8, 2026</div>
+            <div>commit 88c36326</div>
+            <span class="be-tag">0.995× C Lua 5.4.7</span>
+          </div>
+          <div>
+            <h2><a href="./reaching-c-lua-parity.html">Reaching C Lua 5.4.7 parity in pure Rust</a></h2>
+            <p>omniLua now matches reference C Lua 5.4.7 at 0.995× geomean across 27 unmodified third-party benchmarks (Are We Fast Yet and CLBG) in a portable pure-Rust interpreter with zero JIT and zero PGO. Charts from the multi-month trajectory, the six optimization waves that closed the final 19%, and the workloads where C Lua still wins.</p>
+            <a class="be-more" href="./reaching-c-lua-parity.html">Read post ▸</a>
+          </div>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="frame">
+      <div class="flinks">
+        <a href="../index.html">Home</a>
+        <a href="../guide/">Docs</a>
+        <a href="../performance.html">Performance</a>
+        <a href="https://github.com/ianm199/omnilua">GitHub ↗</a>
+        <a href="https://crates.io/crates/omnilua">crates.io ↗</a>
+        <a href="https://www.npmjs.com/package/omnilua">npm ↗</a>
+      </div>
+      <p class="colophon">omniLua is a port of <a href="https://www.lua.org/">Lua</a>, created by Roberto Ierusalimschy, Luiz Henrique de Figueiredo, and Waldemar Celes at PUC-Rio. Lua and this port are both distributed under the MIT license. <em>Set in Fraunces, Spectral &amp; IBM&nbsp;Plex&nbsp;Mono.</em></p>
+    </div>
+  </footer>
+  <script>
+    document.querySelectorAll('a[href^="http"]').forEach(a => { a.target = "_blank"; a.rel = "noopener"; });
+  </script>
+</body>
+</html>

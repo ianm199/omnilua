@@ -134,13 +134,13 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
         <span class="sec-rule"></span>
       </div>
 
-      <p class="lead">omniLua is written in Rust, so the same build runs natively and compiles to WebAssembly. mlua and rlua are C-backed and can't run in the browser. That, plus five Lua versions from one build and a sandbox for untrusted scripts, is the reason to pick it.</p>
+      <p class="lead">omniLua is written in Rust, so the same build runs natively and compiles directly to <code>wasm32-unknown-unknown</code> with no Emscripten or C toolchain. That, plus five Lua versions from one build and a sandbox for untrusted scripts, is the reason to pick it.</p>
 
       <table class="spec">
         <thead><tr><th></th><th>omniLua</th><th>mlua</th></tr></thead>
         <tbody>
           <tr><td>Pure Rust, no C</td><td>yes</td><td>no</td></tr>
-          <tr><td>Runs in the browser (wasm)</td><td>yes</td><td>no</td></tr>
+          <tr><td><code>wasm32-unknown-unknown</code> (no Emscripten)</td><td>yes</td><td>no</td></tr>
           <tr><td>Lua versions</td><td>5.1–5.5</td><td>one per build</td></tr>
           <tr><td>Sandbox for untrusted scripts</td><td>yes</td><td>Luau only</td></tr>
           <tr><td>LuaJIT speed</td><td>no</td><td>yes</td></tr>
@@ -161,13 +161,13 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
           <h3>Game scripting</h3>
           <div class="m-sub">embed in your engine</div>
           <p>Script your game in Lua and keep that scripting when the game ships to the browser. The repo has a Bevy example that drives an entity from Lua each frame and builds to wasm.</p>
-          <div class="m-cmd"><span class="pr">#</span> omnilua = "0.4"</div>
+          <div class="m-cmd"><span class="pr">#</span> omnilua = "0.7"</div>
         </div>
         <div class="mode">
           <div class="m-idx">ii.</div>
           <h3>Untrusted scripts</h3>
           <div class="m-sub">mods, plugins, user code</div>
-          <p>Run user-supplied scripts in a sandbox with hard CPU and memory limits and the standard library removed. The limits can't be caught from Lua and refill per run.</p>
+          <p>Run user-supplied scripts in a sandbox with hard CPU and memory limits and host-access globals removed. The limits can't be caught from Lua and refill per run.</p>
           <div class="m-cmd">Lua::sandboxed(..)</div>
         </div>
         <div class="mode">
@@ -187,18 +187,17 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
       </div>
 
       <div class="features">
-        <div class="feat"><b>Official test suite</b><span>5.4 passes the full upstream PUC-Rio suite, run unmodified by <code>./harness/run_official_all.sh</code>.</span></div>
+        <div class="feat"><b>Official test suites</b><span>5.4 (32/32) and 5.5 (33/33) pass the upstream PUC-Rio suites under their portable <code>_soft</code>/<code>_port</code> settings via <code>./harness/run_official_all.sh</code>.</span></div>
         <div class="feat"><b>LuaRocks</b><span>Runs the stock LuaRocks 3.11.1 client and installs pure-Lua rocks such as <code>inspect</code>, <code>dkjson</code>, and <code>argparse</code>.</span></div>
-        <div class="feat"><b>Memory safety</b><span>No <code>unsafe</code> outside the garbage collector, the dynamic-library loader, and the wasm ABI.</span></div>
       </div>
 
       <table class="spec">
         <caption>Each version is tested against real Lua</caption>
         <thead><tr><th>Version</th><th>Tested against</th></tr></thead>
         <tbody>
-          <tr><td>5.4</td><td>The full official PUC-Rio suite</td></tr>
-          <tr><td>5.3 / 5.5</td><td>Their own upstream test suites</td></tr>
-          <tr><td>5.1 / 5.2</td><td>The reference <code>lua</code> binary</td></tr>
+          <tr><td>5.4 / 5.5</td><td>Upstream PUC-Rio suites (<code>_soft</code>/<code>_port</code>: 32/32 and 33/33)</td></tr>
+          <tr><td>5.3</td><td>Upstream 5.3 suite (<code>_soft</code>/<code>_port</code>: 26/27; <code>db.lua</code> fails)</td></tr>
+          <tr><td>5.1 / 5.2</td><td>Upstream suites + reference <code>lua</code> (21/23 and 24/26)</td></tr>
         </tbody>
       </table>
       <p class="methodology">This is Lua source compatibility, not C API/ABI compatibility. 5.1 and 5.2 have no integer type, and <code>math.random</code> uses a Rust PRNG, so its sequence differs from C.</p>
@@ -213,10 +212,10 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
       <p class="sec-intro">At parity with reference C Lua 5.4.7 across unmodified third-party benchmarks, tracked per commit. Pure portable Rust interpreter — no JIT, no PGO.</p>
 
       <div class="stats">
-        <div class="stat win"><div class="s-num">0.995<span class="x">×</span></div><div class="s-lbl">27 third-party benchmarks<br>0.985× AWFY · 1.006× CLBG</div></div>
-        <div class="stat win"><div class="s-num">15<span class="x">/27</span></div><div class="s-lbl">at or faster than C<br>median 1.000× · no JIT</div></div>
+        <div class="stat win"><div class="s-num">0.995<span class="x">×</span></div><div class="s-lbl">27 third-party benchmarks<br>median 1.000× · 15/27 ≤ C</div></div>
+        <div class="stat win"><div class="s-num">0.985<span class="x">×</span></div><div class="s-lbl">Are We Fast Yet<br>14 unmodified benchmarks</div></div>
+        <div class="stat"><div class="s-num">1.006<span class="x">×</span></div><div class="s-lbl">CLBG Lua-Benchmarks<br>13 unmodified benchmarks</div></div>
         <div class="stat win"><div class="s-num">0.65<span class="x">×</span></div><div class="s-lbl">fastest external workload<br>Storage · 1.5× faster than C</div></div>
-        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety cost<br>zero unsafe in VM loop</div></div>
       </div>
 
       <div class="hero-cta" style="margin-top:32px">
@@ -237,7 +236,7 @@ lua.exec(<span class="str">"print(6 * 7)"</span>);</pre>
         </div>
         <div class="install">
           <div class="ih">Embed in Rust</div>
-          <code><span class="cm"># Cargo.toml</span><br>omnilua = "0.4"</code>
+          <code><span class="cm"># Cargo.toml</span><br>omnilua = "0.7"</code>
         </div>
         <div class="install">
           <div class="ih">Browser / Node</div>

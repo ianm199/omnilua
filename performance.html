@@ -42,7 +42,7 @@
       <div class="stats rise d2">
         <div class="stat win"><div class="s-num">0.995<span class="x">×</span></div><div class="s-lbl">27 third-party benchmarks<br>0.985× AWFY · 1.006× CLBG</div></div>
         <div class="stat win"><div class="s-num">15<span class="x">/27</span></div><div class="s-lbl">at or faster than C<br>median 1.000× · best 0.65×</div></div>
-        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety tax<br>zero unsafe in VM loop</div></div>
+        <div class="stat win"><div class="s-num">0.65<span class="x">×</span></div><div class="s-lbl">fastest external workload<br>Storage · 1.5× faster than C</div></div>
         <div class="stat"><div class="s-num"><span id="live-rss">1.69</span><span class="x">×</span></div><div class="s-lbl">peak memory geomean<br>vs reference C 5.4.7</div></div>
       </div>
     </section>
@@ -117,21 +117,21 @@
 
     <section id="how">
       <div class="sec-head">
-        <h2>How a safe Rust interpreter matches C</h2>
+        <h2>How a pure-Rust interpreter matches C</h2>
         <span class="sec-rule"></span>
       </div>
-      <p class="sec-intro">Closing the gap from <code>1.38×</code> to parity took interpreter, table, and GC layout work — with zero JIT and no new <code>unsafe</code>.</p>
+      <p class="sec-intro">Closing the gap from <code>1.38×</code> to parity took static bytecode verification, quickened interpreter ops, compact table layouts, and slab-backed GC — with no JIT and no PGO.</p>
 
       <div class="decomp">
         <div class="d zero">
-          <div class="d-tax">0 unsafe</div>
-          <h3>Verified safe VM</h3>
-          <p>A one-time static verifier validates every prototype's registers, constants, and jump targets before entry, keeping the hot dispatch loop bounds-safe with no <code>unsafe</code> outside the GC, dynamic loader, and wasm ABI.</p>
+          <div class="d-tax">verified</div>
+          <h3>Static bytecode pass</h3>
+          <p>A one-time verifier checks every prototype's registers, constants, and jump targets before entry, hoisting invariant checks out of the hot dispatch loop across Lua 5.1–5.5 and <code>wasm32-unknown-unknown</code>.</p>
         </div>
         <div class="d">
           <div class="d-tax">quickened</div>
           <h3>Pure interpreter</h3>
-          <p>Hookless internal superinstructions, runtime float-first self-quickening, 64-byte-aligned GC bump slabs, and pooled small-table slices keep <code>pc</code> in a register and work identically on native and <code>wasm32</code>.</p>
+          <p>Hookless internal superinstructions, runtime float-first self-quickening, 64-byte-aligned GC bump slabs, and pooled small-table slices keep <code>pc</code> in a register and run on both native and <code>wasm32-unknown-unknown</code>.</p>
         </div>
         <div class="d">
           <div class="d-tax">0.65×–1.22×</div>

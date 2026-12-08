@@ -102,14 +102,14 @@ lua54.tryExec("print(3 / 3)"); // 1.0   (5.4 has integers)
 `version` accepts `"5.1"` through `"5.5"`; the default is `"5.4"`.
 `lua.setVersion("5.2")` switches an existing runtime, resetting its state, and
 `lua.currentVersion()` reports the current one. The version also sets the
-standard-library roster: `bit32` is 5.2 only, `utf8` and `string.pack` are 5.3+,
+standard-library roster: `bit32` is in 5.2 and 5.3, `utf8` and `string.pack` are 5.3+,
 and so on. The [playground](https://ianm199.github.io/omnilua/) uses this API to
 run one snippet across all five versions.
 
 ## Size
 
 You ship one WebAssembly module — lexer, parser, VM, GC, and standard library,
-about 1.16 MB — plus a few kilobytes of JS. There's no Emscripten glue and no
+about 1.37 MB uncompressed (~419 KB gzipped) — plus a few kilobytes of JS. There's no Emscripten glue and no
 separate `liblua`. Serve the `.wasm` with `Content-Type: application/wasm` and
 gzip or brotli, and the browser stream-compiles it; `loadLuaRs(luaRsWasmUrl)`
 fetches it for you.

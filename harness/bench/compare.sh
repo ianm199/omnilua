@@ -108,6 +108,7 @@ RS_SHA=$(sha12 "$RS_BIN")
 
 # Per-sample watchdog (COMPARE_MAX_S, default 120s; perl alarm — macOS has no
 # timeout(1)) so a hung workload cannot wedge the ledgered run.
+TIME_BIN="${TIME_BIN:-$([ -x /usr/bin/time ] && echo /usr/bin/time || type -P time)}"
 COMPARE_MAX_S="${COMPARE_MAX_S:-120}"
 measure_one() {
     local bin="$1"
@@ -120,11 +121,11 @@ measure_one() {
         Darwin)
             if [ "$repeat" -le 1 ]; then
                 "$ROOT/harness/bench/with-timeout.sh" "$COMPARE_MAX_S" \
-                    /usr/bin/time -lp "$bin" "$workload" >/dev/null 2>"$tmp"
+                    "$TIME_BIN" -lp "$bin" "$workload" >/dev/null 2>"$tmp"
             else
                 eval_src="for __bench_i = 1, $repeat do dofile([[$workload]]) end"
                 "$ROOT/harness/bench/with-timeout.sh" "$COMPARE_MAX_S" \
-                    /usr/bin/time -lp "$bin" -e "$eval_src" >/dev/null 2>"$tmp"
+                    "$TIME_BIN" -lp "$bin" -e "$eval_src" >/dev/null 2>"$tmp"
             fi
             real=$(awk '$1=="real" {print $2}' "$tmp" | head -1)
             rss=$(awk '/maximum resident set size/ {print $1}' "$tmp" | head -1)
@@ -132,11 +133,11 @@ measure_one() {
         *)
             if [ "$repeat" -le 1 ]; then
                 "$ROOT/harness/bench/with-timeout.sh" "$COMPARE_MAX_S" \
-                    /usr/bin/time -f '%e %M' "$bin" "$workload" >/dev/null 2>"$tmp"
+                    "$TIME_BIN" -f '%e %M' "$bin" "$workload" >/dev/null 2>"$tmp"
             else
                 eval_src="for __bench_i = 1, $repeat do dofile([[$workload]]) end"
                 "$ROOT/harness/bench/with-timeout.sh" "$COMPARE_MAX_S" \
-                    /usr/bin/time -f '%e %M' "$bin" -e "$eval_src" >/dev/null 2>"$tmp"
+                    "$TIME_BIN" -f '%e %M' "$bin" -e "$eval_src" >/dev/null 2>"$tmp"
             fi
             parsed=$(awk '/^[0-9.]+ [0-9]+$/ {r=$1; k=$2} END {if (r != "") print r, k}' "$tmp")
             real=$(printf '%s' "$parsed" | awk '{print $1}')

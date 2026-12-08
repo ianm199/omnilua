@@ -105,9 +105,12 @@ as `inspect`, `dkjson`, and `argparse`. C rocks are not supported yet.
 
 ## Speed
 
-omniLua is an interpreter and runs at roughly 1.4× the time of reference C, or
-1.2× with PGO. It does not JIT-compile; if you need LuaJIT speed, use mlua.
-[Benchmarks are tracked per commit.](https://ianm199.github.io/omnilua/harness/bench/history/)
+omniLua is a pure-Rust interpreter at parity with stock reference C Lua 5.4.7:
+**0.995×** geomean across 27 unmodified third-party benchmarks (**0.985×** on
+[Are We Fast Yet](https://github.com/smarr/are-we-fast-yet), **1.006×** on
+[CLBG Lua-Benchmarks](https://github.com/gligneul/Lua-Benchmarks), and **1.17×**
+on upstream Lua 5.4.7 `all.lua`), with no JIT and no PGO. For LuaJIT speed, use
+mlua. [Full benchmarks and per-commit history.](https://ianm199.github.io/omnilua/performance.html)
 
 ## License
 

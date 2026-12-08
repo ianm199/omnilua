@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>omniLua — performance</title>
-  <meta name="description" content="omniLua benchmarks vs reference C: about 1.38× wall-time geomean across the tracked workloads, faster than C on two of them. Memory safety costs almost nothing; the gap comes from value representation and dispatch.">
+  <meta name="description" content="omniLua vs reference C Lua 5.4.7: 0.995× geomean across 27 unmodified third-party benchmarks (0.985× Are We Fast Yet, 1.006× CLBG) in pure portable Rust with no JIT and no PGO.">
   <meta property="og:title" content="omniLua — performance">
-  <meta property="og:description" content="omniLua benchmarks vs reference C: about 1.38× wall time, faster on two workloads, with memory safety costing almost nothing.">
+  <meta property="og:description" content="At parity with reference C Lua 5.4.7: 0.995× geomean across 27 unmodified third-party benchmarks in pure portable Rust, with WASM support and zero JIT.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ianm199.github.io/omnilua/performance.html">
   <meta property="og:image" content="https://ianm199.github.io/omnilua/assets/og.png">
@@ -34,29 +34,53 @@
 
   <main class="frame" id="top">
     <section class="hero" style="padding-bottom:36px">
-      <h1 class="rise" style="font-size:clamp(40px,7vw,80px)">omniLua vs<br><em>reference&nbsp;C</em></h1>
-      <p class="sub rise d1">About <span class="live-wall">1.38</span>× the wall-clock time of reference C across the tracked workloads. Memory safety costs almost nothing — the gap is value representation and dispatch.</p>
+      <h1 class="rise" style="font-size:clamp(40px,7vw,80px)">At parity with<br><em>reference&nbsp;C</em></h1>
+      <p class="sub rise d1"><b>0.995×</b> geomean across 27 unmodified third-party Lua benchmarks (<b>0.985×</b> Are We Fast Yet, <b>1.006×</b> CLBG) on a stock release build — pure portable Rust, WebAssembly-compatible, no JIT, no PGO.</p>
     </section>
 
     <section style="padding-top:0;border-top:0">
       <div class="stats rise d2">
-        <div class="stat"><div class="s-num"><span class="live-wall">1.38</span><span class="x">×</span></div><div class="s-lbl">wall-time geomean<br><span id="live-n">9</span> tracked workloads, stock</div></div>
-        <div class="stat win"><div class="s-num"><span id="live-best">0.47</span><span class="x">×</span></div><div class="s-lbl" id="live-best-lbl">table_ops_long<br>2.1× faster than C</div></div>
-        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety tax<br>bounds + RefCell guards</div></div>
-        <div class="stat"><div class="s-num"><span id="live-rss">1.77</span><span class="x">×</span></div><div class="s-lbl">peak memory geomean<br>vs reference C</div></div>
+        <div class="stat win"><div class="s-num">0.995<span class="x">×</span></div><div class="s-lbl">27 third-party benchmarks<br>0.985× AWFY · 1.006× CLBG</div></div>
+        <div class="stat win"><div class="s-num">15<span class="x">/27</span></div><div class="s-lbl">at or faster than C<br>median 1.000× · best 0.65×</div></div>
+        <div class="stat win"><div class="s-num">~0<span class="x">%</span></div><div class="s-lbl">safety tax<br>zero unsafe in VM loop</div></div>
+        <div class="stat"><div class="s-num"><span id="live-rss">1.69</span><span class="x">×</span></div><div class="s-lbl">peak memory geomean<br>vs reference C 5.4.7</div></div>
       </div>
+    </section>
+
+    <section id="external">
+      <div class="sec-head">
+        <h2>Third-party benchmarks</h2>
+        <span class="sec-rule"></span>
+      </div>
+      <p class="sec-intro">Unmodified upstream suites run head-to-head against stock C Lua 5.4.7 at commit <code>88c36326</code>. Ratio = omniLua ÷ reference C; lower is faster and <code>1.00×</code> is parity.</p>
+
+      <div class="chart-block">
+        <div class="chart-controls" style="margin-top:0">
+          <span class="grp"><span class="glabel">suite</span><span class="pillset" id="ext-suite"></span></span>
+          <span class="stamp" id="ext-summary">geomean 0.995× C · 0.992× instructions</span>
+        </div>
+        <div id="ext-bars" class="bars"></div>
+        <div class="bars-legend">
+          <span><i style="background:var(--good)"></i> at or faster than C (≤1.00×)</span>
+          <span><i style="background:var(--ink-soft)"></i> within 15% of C (1.01×–1.15×)</span>
+          <span><i style="background:var(--accent)"></i> slower (&gt;1.15×)</span>
+          <span>│ parity (1.00×)</span>
+        </div>
+      </div>
+
+      <p class="methodology"><b>Method:</b> Linux x86-64 (AMD Ryzen 9 9950X), best-of-3 <code>perf stat -e cycles:u,instructions:u</code> per benchmark. Stock <code>cargo build --release</code> vs upstream PUC-Rio Lua 5.4.7 default Makefile (<code>gcc -O2</code>). Suites: <a href="https://github.com/smarr/are-we-fast-yet">Are We Fast Yet</a> (14 Lua benchmarks, <code>0.985×</code> cycles / <code>0.975×</code> instructions) and <a href="https://github.com/gligneul/Lua-Benchmarks">CLBG Lua-Benchmarks</a> (13 benchmarks, <code>1.006×</code> cycles / <code>1.010×</code> instructions). Upstream Lua 5.4.7 test suite <code>all.lua</code> runs at <code>1.17×</code>.</p>
     </section>
 
     <section id="numbers">
       <div class="sec-head">
-        <h2>The numbers</h2>
+        <h2>Per-commit tracking</h2>
         <span class="sec-rule"></span>
       </div>
-      <p class="sec-intro">Ratio = omniLua ÷ reference C on the same workload. Lower is better; <code>1.00×</code> is parity.</p>
+      <p class="sec-intro">Our internal regression suite is measured interleaved against reference C across commits. The 9 tracked core workloads sit at <span class="live-wall">0.62</span>× wall-time geomean (<code>0.91×</code> excluding <code>table_ops_long</code>'s slice shift; <code>0.90×</code> across all 28 internal workloads).</p>
 
       <div class="chart-block" id="snapshot">
-        <h3>Latest commit, by workload</h3>
-        <p class="chsub">Wall-time ratio at the most recent benchmarked commit (<span id="gen-stamp"></span>), fastest to slowest.</p>
+        <h3>Latest commit, tracked workloads</h3>
+        <p class="chsub">Wall-time ratio at the most recent benchmarked commit (<span id="gen-stamp">88c3632</span>), fastest to slowest.</p>
         <div id="bars" class="bars"></div>
         <div class="bars-legend">
           <span><i style="background:var(--good)"></i> faster than C</span>
@@ -88,31 +112,31 @@
         <div class="chart-legend" id="rss-legend"></div>
       </div>
 
-      <p class="methodology">omniLua ÷ reference Lua&nbsp;5.4.7, best of interleaved runs per commit. Two workloads beat C (table-bulk); the slowest are GC- and call-heavy. Method: <code>docs/MEASUREMENT_PROTOCOL.md</code>.</p>
+      <p class="methodology">omniLua ÷ reference Lua&nbsp;5.4.7, best of 5 interleaved runs per commit via <code>harness/bench/compare.sh</code>. Method: <code>docs/MEASUREMENT_PROTOCOL.md</code>. Full history: <a href="./harness/bench/history/">standalone dashboard</a>.</p>
     </section>
 
-    <section id="gap">
+    <section id="how">
       <div class="sec-head">
-        <h2>Where the gap is</h2>
+        <h2>How a safe Rust interpreter matches C</h2>
         <span class="sec-rule"></span>
       </div>
-      <p class="sec-intro">We removed the bounds checks and borrow guards to measure them. That's not where the time goes.</p>
+      <p class="sec-intro">Closing the gap from <code>1.38×</code> to parity took interpreter, table, and GC layout work — with zero JIT and no new <code>unsafe</code>.</p>
 
       <div class="decomp">
         <div class="d zero">
-          <div class="d-tax">~0%</div>
-          <h3>Safety tax</h3>
-          <p>Bounds checks and <code>RefCell</code> guards cost almost no wall time. No <code>unsafe</code> outside the GC, the loader, and the wasm ABI.</p>
+          <div class="d-tax">0 unsafe</div>
+          <h3>Verified safe VM</h3>
+          <p>A one-time static verifier validates every prototype's registers, constants, and jump targets before entry, keeping the hot dispatch loop bounds-safe with no <code>unsafe</code> outside the GC, dynamic loader, and wasm ABI.</p>
         </div>
         <div class="d">
-          <div class="d-tax">16 vs 8</div>
-          <h3>Representation</h3>
-          <p>Each value is <code>16</code> bytes where C packs <code>8</code> (no NaN-boxing yet) — most of the ~2.3× instruction gap on the hot path.</p>
+          <div class="d-tax">quickened</div>
+          <h3>Pure interpreter</h3>
+          <p>Hookless internal superinstructions, runtime float-first self-quickening, 64-byte-aligned GC bump slabs, and pooled small-table slices keep <code>pc</code> in a register and work identically on native and <code>wasm32</code>.</p>
         </div>
         <div class="d">
-          <div class="d-tax">dispatch</div>
-          <h3>Dispatch</h3>
-          <p>A <code>match</code> loop versus C's computed-goto threading. PGO recovers some of it.</p>
+          <div class="d-tax">0.65×–1.22×</div>
+          <h3>Honest tradeoffs</h3>
+          <p>Faster than C on short-lived allocation (<code>Storage</code> 0.65×, <code>binary-trees</code> 0.90×) and tight array/float loops (<code>mandelbrot</code> 0.91×, <code>Sieve</code> 0.96×); C Lua still leads on deep recursion (<code>ack</code> 1.21×), huge live graphs (<code>Havlak</code> 1.22×), and <code>all.lua</code> (1.17×).</p>
         </div>
       </div>
 
@@ -131,7 +155,7 @@
         <a href="https://www.npmjs.com/package/omnilua">npm ↗</a>
         <a href="https://docs.rs/omnilua">docs.rs ↗</a>
       </div>
-      <p class="fineprint">About <span class="live-wall">1.38</span>× reference-C wall time across the tracked workloads, tracked per commit.</p>
+      <p class="fineprint">At parity with reference C Lua 5.4.7: 0.995× geomean across 27 unmodified third-party benchmarks (0.985× AWFY, 1.006× CLBG), pure Rust interpreter with no JIT and no PGO.</p>
       <p class="colophon">omniLua is a port of <a href="https://www.lua.org/">Lua</a>, created by Roberto Ierusalimschy, Luiz Henrique de Figueiredo, and Waldemar Celes at PUC-Rio. Lua and this port are both distributed under the MIT license. <em>Set in Fraunces, Spectral &amp; IBM&nbsp;Plex&nbsp;Mono.</em></p>
     </div>
   </footer>
@@ -139,27 +163,100 @@
   <div class="chart-tip" id="chart-tip"></div>
 
   <script>
-    /* The "nice graphs": live per-commit benchmark trajectory, fetched from the
-       same ledger-derived data the standalone dashboard uses (emitted by
-       harness/bench/history.py as series.json). One source of truth. */
+    /* Unmodified third-party benchmark snapshot at commit 88c36326 (Wave 13),
+       best-of-3 perf stat cycles:u & instructions:u vs reference Lua 5.4.7. */
+    const EXT_BENCH = [
+      // Are We Fast Yet (14 unmodified Lua benchmarks)
+      { name: "Storage",        suite: "awfy", cyc: 0.651, ins: 0.652 },
+      { name: "CD",             suite: "awfy", cyc: 0.849, ins: 0.888 },
+      { name: "Json",           suite: "awfy", cyc: 0.956, ins: 1.006 },
+      { name: "Sieve",          suite: "awfy", cyc: 0.957, ins: 0.974 },
+      { name: "DeltaBlue",      suite: "awfy", cyc: 0.987, ins: 0.975 },
+      { name: "NBody",          suite: "awfy", cyc: 0.994, ins: 1.062 },
+      { name: "Richards",       suite: "awfy", cyc: 0.997, ins: 1.061 },
+      { name: "Mandelbrot",     suite: "awfy", cyc: 0.998, ins: 0.891 },
+      { name: "Towers",         suite: "awfy", cyc: 1.013, ins: 1.058 },
+      { name: "List",           suite: "awfy", cyc: 1.045, ins: 1.107 },
+      { name: "Bounce",         suite: "awfy", cyc: 1.067, ins: 1.087 },
+      { name: "Queens",         suite: "awfy", cyc: 1.087, ins: 1.069 },
+      { name: "Permute",        suite: "awfy", cyc: 1.102, ins: 1.010 },
+      { name: "Havlak",         suite: "awfy", cyc: 1.219, ins: 0.924 },
+      // CLBG / gligneul/Lua-Benchmarks (13 unmodified Lua benchmarks)
+      { name: "binary-trees",   suite: "clbg", cyc: 0.901, ins: 0.791 },
+      { name: "mandelbrot",     suite: "clbg", cyc: 0.912, ins: 1.016 },
+      { name: "n-body",         suite: "clbg", cyc: 0.948, ins: 0.989 },
+      { name: "fixpoint-fact",  suite: "clbg", cyc: 0.956, ins: 1.004 },
+      { name: "queen",          suite: "clbg", cyc: 0.960, ins: 0.990 },
+      { name: "heapsort",       suite: "clbg", cyc: 0.965, ins: 1.061 },
+      { name: "fannkuch-redux", suite: "clbg", cyc: 1.000, ins: 1.056 },
+      { name: "k-nucleotide",   suite: "clbg", cyc: 1.010, ins: 0.976 },
+      { name: "sieve",          suite: "clbg", cyc: 1.028, ins: 1.072 },
+      { name: "fasta",          suite: "clbg", cyc: 1.054, ins: 1.066 },
+      { name: "spectral-norm",  suite: "clbg", cyc: 1.064, ins: 1.028 },
+      { name: "juliaset",       suite: "clbg", cyc: 1.108, ins: 1.038 },
+      { name: "ack",            suite: "clbg", cyc: 1.213, ins: 1.085 },
+    ];
+
+    const EXT_PRESETS = [
+      { label: "all 27", value: "all" },
+      { label: "AWFY (14)", value: "awfy" },
+      { label: "CLBG (13)", value: "clbg" },
+    ];
+    let extSuiteIdx = 0;
+
+    function geomean(vals) {
+      let s = 0;
+      for (const v of vals) s += Math.log(v);
+      return Math.exp(s / vals.length);
+    }
+
+    function renderExternal() {
+      const suite = EXT_PRESETS[extSuiteIdx].value;
+      const rows = (suite === "all" ? EXT_BENCH : EXT_BENCH.filter(r => r.suite === suite))
+        .slice()
+        .sort((a, b) => a.cyc - b.cyc);
+      const gmCyc = geomean(rows.map(r => r.cyc));
+      const gmIns = geomean(rows.map(r => r.ins));
+      const wins = rows.filter(r => r.cyc <= 1.001).length;
+      document.getElementById("ext-summary").textContent =
+        `geomean ${gmCyc.toFixed(3)}× C · ${gmIns.toFixed(3)}× ins · ${wins}/${rows.length} ≤ 1.00×`;
+
+      const SCALE = 1.5;
+      const barsEl = document.getElementById("ext-bars");
+      barsEl.innerHTML = "";
+      for (const r of rows) {
+        const cls = r.cyc <= 1.001 ? "win" : (r.cyc > 1.15 ? "slow" : "");
+        const w = Math.min(100, (r.cyc / SCALE) * 100);
+        const tag = suite === "all" ? ` <span style="color:var(--faint);font-size:11px">${r.suite}</span>` : "";
+        const div = document.createElement("div");
+        div.className = "bar-row";
+        div.innerHTML =
+          `<div class="bl">${r.name}${tag}</div>` +
+          `<div class="bar-track"><div class="par" style="left:${(1.0 / SCALE) * 100}%"></div>` +
+          `<div class="bar-fill ${cls}" style="width:${w}%"></div></div>` +
+          `<div class="bv ${cls}">${r.cyc.toFixed(2)}×</div>`;
+        div.title = `${r.name} (${r.suite.toUpperCase()}): ${r.cyc.toFixed(3)}× cycles, ${r.ins.toFixed(3)}× instructions vs C Lua 5.4.7`;
+        barsEl.appendChild(div);
+      }
+      renderPills("ext-suite", EXT_PRESETS, extSuiteIdx, i => { extSuiteIdx = i; renderExternal(); });
+    }
+
+    /* Live per-commit benchmark trajectory, fetched from the same
+       ledger-derived series.json the standalone dashboard uses. */
     const SERIES_URL = "./harness/bench/history/series.json";
 
-    /* Fallback snapshot if series.json can't be fetched — last verified full
-       run, commit 941aec5 (2026-06-13), so the section is never empty. */
+    /* Fallback snapshot if series.json can't be fetched — commit 88c36326. */
     const FALLBACK = [
-      ["table_ops_long", 0.43], ["table_hash_pressure", 0.82], ["table_field_index", 1.17],
-      ["string_ops_long", 1.27], ["coroutine_pingpong", 1.33], ["mandelbrot", 1.34],
-      ["string_ops", 1.47], ["binarytrees", 1.53], ["fibonacci", 1.56],
-      ["gc_pressure", 1.75], ["global_settabup_same", 2.12], ["method_calls", 2.16],
-      ["table_setfield_same", 2.30],
+      ["table_ops_long", 0.03], ["gc_pressure", 0.73], ["binarytrees", 0.74],
+      ["mandelbrot", 0.88], ["table_hash_pressure", 0.95], ["string_ops_long", 0.95],
+      ["closure_ops", 0.98], ["fibonacci", 1.07], ["string_ops", 1.07],
     ];
 
     const SVGNS = "http://www.w3.org/2000/svg";
     const muted = new Set();
     let DATA = null;
 
-    /* Per-chart zoom controls, matching the old dashboard's range so the early
-       pre-optimization spikes can be zoomed out to. Defaults: y-max 10×, last 50. */
+    /* Per-chart zoom controls. Defaults: y-max 3×, last 50 commits. */
     const YMAX_PRESETS = [
       { label: "3×", value: 3 }, { label: "10×", value: 10 }, { label: "30×", value: 30 },
       { label: "100×", value: 100 }, { label: "all", value: Infinity },
@@ -168,7 +265,7 @@
       { label: "10", value: 10 }, { label: "25", value: 25 }, { label: "50", value: 50 },
       { label: "all", value: Infinity },
     ];
-    const chartState = { wall: { yi: 1, wi: 2 }, rss: { yi: 1, wi: 2 } };
+    const chartState = { wall: { yi: 0, wi: 2 }, rss: { yi: 0, wi: 2 } };
 
     const tip = document.getElementById("chart-tip");
     function showTip(evt, html) { tip.innerHTML = html; tip.classList.add("show"); moveTip(evt); }
@@ -314,7 +411,7 @@
     }
 
     function renderBars(rows) {
-      const SCALE = 2.5;
+      const SCALE = 2.0;
       const barsEl = document.getElementById("bars");
       barsEl.innerHTML = "";
       for (const [name, r] of rows) {
@@ -331,8 +428,6 @@
       }
     }
 
-    /* Bars show only workloads measured at the headline commit, so a workload
-       that left the bench set does not appear with an old value. */
     function latestSnapshot() {
       const at = DATA.headline && DATA.headline.commit;
       return DATA.wall_ids
@@ -351,36 +446,22 @@
         const svg = document.getElementById(cid);
         svg.outerHTML = `<div class="chart-fallback">Live trajectory unavailable (${msg}). The standalone <a href="./harness/bench/history/">dashboard</a> has the full per-commit charts.</div>`;
       }
-      document.getElementById("gen-stamp").textContent = "last verified run, 941aec5";
+      document.getElementById("gen-stamp").textContent = "last verified run, 88c3632";
       renderBars(FALLBACK);
     }
 
-    /* Headline stats come from the same series.json as the charts; the
-       numbers in the markup are the last regenerated values, shown when the
-       fetch fails. */
     function renderHeadline(h) {
       if (!h || typeof h.wall_geomean !== "number") return;
       const wall = h.wall_geomean.toFixed(2);
       document.querySelectorAll(".live-wall").forEach(el => { el.textContent = wall; });
-      if (typeof h.n_workloads === "number") {
-        document.getElementById("live-n").textContent = h.n_workloads;
-      }
       if (typeof h.rss_geomean === "number") {
         document.getElementById("live-rss").textContent = h.rss_geomean.toFixed(2);
-      }
-      if (Array.isArray(h.best_workload) && typeof h.best_workload[1] === "number") {
-        const [name, ratio] = h.best_workload;
-        document.getElementById("live-best").textContent = ratio.toFixed(2);
-        const lbl = document.getElementById("live-best-lbl");
-        lbl.textContent = name;
-        lbl.appendChild(document.createElement("br"));
-        lbl.appendChild(document.createTextNode(
-          ratio < 1 ? `${(1 / ratio).toFixed(1)}× faster than C` : `${ratio.toFixed(1)}× C`));
       }
     }
 
     async function boot() {
       document.querySelectorAll('a[href^="http"]').forEach(a => { a.target = "_blank"; a.rel = "noopener"; });
+      renderExternal();
       try {
         const resp = await fetch(SERIES_URL, { cache: "no-store" });
         if (!resp.ok) throw new Error("HTTP " + resp.status);

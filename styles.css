@@ -404,6 +404,87 @@ footer .colophon em { font-style: italic; color: var(--ink-soft); }
 .doc .note .nl { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 5px; }
 .doc .next { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; }
 
+/* ── blog (editorial index & technical posts) ────────────────────────── */
+.blog-hero { padding: 64px 0 38px; border-top: 0; }
+.blog-hero h1 { font-size: clamp(40px, 6.4vw, 68px); font-weight: 600; letter-spacing: -0.025em; line-height: 0.98; }
+.blog-hero h1 em { font-style: italic; font-weight: 500; color: var(--accent); }
+.blog-hero .sub { max-width: 640px; font-size: 20px; color: var(--ink-soft); margin: 20px 0 0; line-height: 1.5; }
+
+.blog-list { border-top: 1px solid var(--rule-strong); margin-top: 12px; }
+.blog-entry { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 28px; padding: 34px 0; border-bottom: 1px solid var(--rule); align-items: baseline; }
+.blog-entry .be-meta { font-family: var(--mono); font-size: 12.5px; color: var(--muted); line-height: 1.65; }
+.blog-entry .be-meta .be-tag { display: inline-block; margin-top: 6px; padding: 2px 8px; border-radius: 999px; background: var(--good-wash); color: var(--good); font-size: 11px; letter-spacing: 0.03em; }
+.blog-entry h2 { font-size: clamp(26px, 3.4vw, 34px); line-height: 1.1; margin: 0 0 12px; }
+.blog-entry h2 a { background: none; }
+.blog-entry h2 a:hover { color: var(--accent); }
+.blog-entry p { max-width: 640px; color: var(--ink-soft); margin: 0 0 14px; font-size: 18px; line-height: 1.6; }
+.blog-entry .be-more { font-family: var(--mono); font-size: 13px; color: var(--accent); background: none; }
+.blog-entry .be-more:hover { color: var(--accent-deep); }
+@media (max-width: 720px) { .blog-entry { grid-template-columns: 1fr; gap: 10px; } }
+
+.post-head { padding: 56px 0 36px; border-top: 0; max-width: 860px; }
+.post-kicker { font-family: var(--mono); font-size: 12px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; margin-bottom: 18px; }
+.post-kicker a { color: var(--accent); background: none; }
+.post-kicker .sep { color: var(--faint); }
+.post-head h1 { font-size: clamp(38px, 6.2vw, 68px); font-weight: 600; letter-spacing: -0.028em; line-height: 0.98; }
+.post-head h1 em { font-style: italic; font-weight: 500; color: var(--accent); }
+.post-head .sub { max-width: 700px; font-size: clamp(19px, 2.2vw, 22px); color: var(--ink-soft); margin: 22px 0 0; line-height: 1.52; }
+.post-head .sub b { color: var(--ink); font-weight: 600; }
+
+.post-sec { padding: 48px 0; border-top: 1px solid var(--rule); }
+.post-sec h2 { font-size: clamp(27px, 3.6vw, 36px); margin: 0 0 18px; letter-spacing: -0.015em; max-width: 740px; }
+.post-sec h3 { font-family: var(--serif-display); font-weight: 600; font-size: 22px; margin: 34px 0 10px; letter-spacing: -0.01em; max-width: 700px; }
+.post-sec p { max-width: var(--measure); color: var(--ink-soft); margin: 0 0 16px; font-size: 18.5px; line-height: 1.66; }
+.post-sec p b, .post-sec li b { color: var(--ink); font-weight: 600; }
+.post-sec ul, .post-sec ol { max-width: var(--measure); color: var(--ink-soft); padding-left: 22px; margin: 0 0 18px; }
+.post-sec li { margin: 7px 0; font-size: 17.5px; line-height: 1.58; }
+.post-sec p code, .post-sec li code, .post-sec h3 code { font-family: var(--mono); font-size: 0.83em; background: var(--paper-2); padding: 1.5px 5px; border-radius: 2px; color: var(--ink); }
+.post-sec .note { max-width: var(--measure); margin: 24px 0; padding: 14px 18px; background: var(--paper-2); border-left: 2px solid var(--accent); border-radius: 0 3px 3px 0; }
+.post-sec .note p { margin: 0; font-size: 16px; }
+.post-sec .note .nl { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 5px; }
+
+/* Dual comparison bar rows (Wave 7 vs Wave 13, or cycles vs instructions) */
+.dual-row { display: grid; grid-template-columns: 196px 1fr 196px; align-items: center; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
+.dual-row .bl { font-family: var(--mono); font-size: 13px; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dual-row .bl .stag { color: var(--faint); font-size: 10.5px; margin-left: 5px; text-transform: uppercase; }
+.dual-track { position: relative; height: 22px; background: var(--paper-2); border-radius: 2px; overflow: hidden; }
+.dual-track .par { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); opacity: 0.72; z-index: 3; }
+.dual-track .bar-top { position: absolute; top: 2px; height: 6px; border-radius: 1.5px; background: var(--faint); opacity: 0.65; z-index: 1; }
+.dual-track .bar-bot { position: absolute; bottom: 2px; height: 10px; border-radius: 1.5px; background: var(--ink-soft); z-index: 2; }
+.dual-track .bar-bot.win { background: var(--good); }
+.dual-track .bar-bot.slow { background: var(--accent); }
+.dual-vals { font-family: var(--mono); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
+.dual-vals b { color: var(--ink); font-weight: 600; }
+.dual-vals b.win { color: var(--good); }
+.dual-vals b.slow { color: var(--accent); }
+.dpill { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 500; margin-left: 6px; background: var(--paper-3); color: var(--muted); }
+.dpill.good { background: var(--good-wash); color: var(--good); }
+.dpill.warn { background: var(--accent-wash); color: var(--accent-deep); }
+@media (max-width: 720px) { .dual-row { grid-template-columns: 122px 1fr 126px; gap: 8px; } .dual-row .bl, .dual-vals { font-size: 11px; } .dpill { display: none; } }
+
+/* Wave engineering ledger cards */
+.wave-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--rule-strong); border: 1px solid var(--rule-strong); border-radius: 3px; overflow: hidden; margin-top: 24px; }
+.wave-card { background: var(--paper-2); padding: 20px 18px; display: flex; flex-direction: column; gap: 8px; }
+.wave-card .wc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
+.wave-card .wc-title { font-family: var(--serif-display); font-weight: 600; font-size: 19px; color: var(--ink); }
+.wave-card .wc-pr { font-family: var(--mono); font-size: 11.5px; color: var(--accent); background: none; }
+.wave-card .wc-stat { font-family: var(--mono); font-size: 12px; color: var(--good); }
+.wave-card p { font-size: 14.5px; line-height: 1.52; color: var(--ink-soft); margin: 0; max-width: none; }
+.wave-card code { font-family: var(--mono); font-size: 12px; background: var(--paper); padding: 1px 4px; border-radius: 2px; color: var(--ink); }
+@media (max-width: 920px) { .wave-grid { grid-template-columns: repeat(2, 1fr); } }
+@media (max-width: 580px) { .wave-grid { grid-template-columns: 1fr; } }
+
+/* Scrollable numeric data table */
+.table-scroll { overflow-x: auto; border: 1px solid var(--rule-strong); border-radius: 3px; background: var(--paper-2); margin-top: 16px; }
+.data-tbl { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.data-tbl th, .data-tbl td { text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
+.data-tbl th:first-child, .data-tbl td:first-child { text-align: left; }
+.data-tbl thead th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--paper-3); border-bottom: 1px solid var(--rule-strong); font-weight: 500; }
+.data-tbl tbody tr:hover { background: var(--paper); }
+.data-tbl tbody tr.sum-row { background: var(--paper-3); font-weight: 600; color: var(--ink); }
+.data-tbl td.win { color: var(--good); font-weight: 600; }
+.data-tbl td.slow { color: var(--accent); }
+
 /* ── load-in animation (restrained, staggered) ───────────────────────── */
 @media (prefers-reduced-motion: no-preference) {
   .rise { opacity: 0; transform: translateY(14px); animation: rise 0.7s cubic-bezier(0.2, 0.7, 0.2, 1) forwards; }

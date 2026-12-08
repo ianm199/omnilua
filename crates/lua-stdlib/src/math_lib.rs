@@ -190,17 +190,27 @@ fn keep_first_arg(state: &mut LuaState) -> Result<(), LuaError> {
 /// `math.abs(x)` — absolute value, preserving integer type when possible.
 ///
 fn math_abs(state: &mut LuaState) -> Result<usize, LuaError> {
-    if let LuaValue::Int(n) = state.value_at(1) {
-        let n = if n < 0 {
-            (0u64.wrapping_sub(n as u64)) as i64
-        } else {
-            n
-        };
-        state.push(LuaValue::Int(n));
-    } else {
-        let x = state.check_number(1)?;
-        state.push(LuaValue::Float(x.abs()));
+    let base = state.ci_base(state.ci).0 as usize;
+    if (state.top.0 as usize) > base {
+        match state.stack[base].val {
+            LuaValue::Int(n) => {
+                let n = if n < 0 {
+                    (0u64.wrapping_sub(n as u64)) as i64
+                } else {
+                    n
+                };
+                state.push(LuaValue::Int(n));
+                return Ok(1);
+            }
+            LuaValue::Float(x) => {
+                state.push(LuaValue::Float(x.abs()));
+                return Ok(1);
+            }
+            _ => {}
+        }
     }
+    let x = state.check_number(1)?;
+    state.push(LuaValue::Float(x.abs()));
     Ok(1)
 }
 
@@ -397,24 +407,44 @@ fn math_toint(state: &mut LuaState) -> Result<usize, LuaError> {
 /// `math.floor(x)` — largest integer ≤ x.
 ///
 fn math_floor(state: &mut LuaState) -> Result<usize, LuaError> {
-    if arg_is_int(state, 1) {
-        keep_first_arg(state)?;
-    } else {
-        let d = state.check_number(1)?.floor();
-        push_int_or_float(state, d);
+    let base = state.ci_base(state.ci).0 as usize;
+    if (state.top.0 as usize) > base {
+        match state.stack[base].val {
+            LuaValue::Int(n) => {
+                state.push(LuaValue::Int(n));
+                return Ok(1);
+            }
+            LuaValue::Float(x) => {
+                push_int_or_float(state, x.floor());
+                return Ok(1);
+            }
+            _ => {}
+        }
     }
+    let d = state.check_number(1)?.floor();
+    push_int_or_float(state, d);
     Ok(1)
 }
 
 /// `math.ceil(x)` — smallest integer ≥ x.
 ///
 fn math_ceil(state: &mut LuaState) -> Result<usize, LuaError> {
-    if arg_is_int(state, 1) {
-        keep_first_arg(state)?;
-    } else {
-        let d = state.check_number(1)?.ceil();
-        push_int_or_float(state, d);
+    let base = state.ci_base(state.ci).0 as usize;
+    if (state.top.0 as usize) > base {
+        match state.stack[base].val {
+            LuaValue::Int(n) => {
+                state.push(LuaValue::Int(n));
+                return Ok(1);
+            }
+            LuaValue::Float(x) => {
+                push_int_or_float(state, x.ceil());
+                return Ok(1);
+            }
+            _ => {}
+        }
     }
+    let d = state.check_number(1)?.ceil();
+    push_int_or_float(state, d);
     Ok(1)
 }
 
@@ -462,6 +492,13 @@ fn math_modf(state: &mut LuaState) -> Result<usize, LuaError> {
 /// `math.sqrt(x)` — square root.
 ///
 fn math_sqrt(state: &mut LuaState) -> Result<usize, LuaError> {
+    let base = state.ci_base(state.ci).0 as usize;
+    if (state.top.0 as usize) > base {
+        if let LuaValue::Float(x) = state.stack[base].val {
+            state.push(LuaValue::Float(x.sqrt()));
+            return Ok(1);
+        }
+    }
     let x = state.check_number(1)?;
     state.push(LuaValue::Float(x.sqrt()));
     Ok(1)

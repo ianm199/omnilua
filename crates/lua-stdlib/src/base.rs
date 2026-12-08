@@ -1476,6 +1476,11 @@ pub(crate) fn dofile_fn(state: &mut LuaState) -> Result<usize, LuaError> {
 /// Lua 5.3+ forward the raw second argument (any value) to `error`, so a table
 /// message becomes the error object itself, unprefixed.
 pub(crate) fn assert_fn(state: &mut LuaState) -> Result<usize, LuaError> {
+    let base = state.ci_base(state.ci).0 as usize;
+    let top = state.top.0 as usize;
+    if top > base && !matches!(state.stack[base].val, LuaValue::Nil | LuaValue::Bool(false)) {
+        return Ok(top - base);
+    }
     if state.to_boolean(1) {
         return Ok(state.top() as usize);
     }

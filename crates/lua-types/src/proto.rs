@@ -57,7 +57,7 @@ pub struct LuaProto {
     /// Quickened internal bytecode with 1-to-1 PC correspondence to `code`.
     /// Built lazily on first verified execution; `code` stays untouched for
     /// `string.dump`, debug hooks, and error line mapping.
-    exec_code: OnceCell<Box<[Instruction]>>,
+    exec_code: OnceCell<Box<[Cell<Instruction>]>>,
 }
 
 impl LuaProto {
@@ -101,8 +101,9 @@ impl LuaProto {
     #[inline]
     pub fn set_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, exec: Box<[Instruction]>) {
         debug_assert_eq!(exec.len(), proto.code.len());
-        let ptr = exec.as_ptr();
-        if proto.exec_code.set(exec).is_ok() {
+        let cells: Box<[Cell<Instruction>]> = exec.into_vec().into_iter().map(Cell::new).collect();
+        let ptr = cells.as_ptr() as *const Instruction;
+        if proto.exec_code.set(cells).is_ok() {
             proto.exec_code_mode.set(mode_bit);
             proto.exec_code_raw.set(ptr);
         } else if proto.exec_code_mode.get() != mode_bit {
@@ -117,10 +118,14 @@ impl LuaProto {
         ptr
     }
 
-    /// Safe view of the quickened instruction slice once built.
+    /// Safe view of the mutable quickened instruction cells when built for `mode_bit`.
     #[inline]
-    pub fn exec_code_slice(&self) -> Option<&[Instruction]> {
-        self.exec_code.get().map(|b| &**b)
+    pub fn exec_code_cells(&self, mode_bit: u8) -> Option<&[Cell<Instruction>]> {
+        if self.exec_code_mode.get() == mode_bit {
+            self.exec_code.get().map(|b| &**b)
+        } else {
+            None
+        }
     }
 
     /// Bytes owned outside the `GcBox` header/object allocation.

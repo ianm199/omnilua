@@ -770,27 +770,31 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
                     && op1 == OP_MMBIN
                     && (op2 == OP_ADD || op2 == OP_SUB)
                     && (code[idx + 3].raw() & 0x7F) == OP_MMBIN
-                    && is_float_at[idx]
-                    && is_float_at[idx + 2]
                 {
-                    exec[idx] = with_op(
-                        i0,
-                        if op2 == OP_ADD {
-                            QOP_MUL_ADD_FF
-                        } else {
-                            QOP_MUL_SUB_FF
-                        },
-                    );
-                    exec[idx + 2] = with_op(
-                        i2,
-                        if op2 == OP_ADD {
-                            QOP_ADD_FF
-                        } else {
-                            QOP_SUB_FF
-                        },
-                    );
-                    idx += 4;
-                    continue;
+                    if is_float_at[idx] && is_float_at[idx + 2] {
+                        exec[idx] = with_op(
+                            i0,
+                            if op2 == OP_ADD {
+                                QOP_MUL_ADD_FF
+                            } else {
+                                QOP_MUL_SUB_FF
+                            },
+                        );
+                        exec[idx + 2] = with_op(
+                            i2,
+                            if op2 == OP_ADD {
+                                QOP_ADD_FF
+                            } else {
+                                QOP_SUB_FF
+                            },
+                        );
+                        idx += 4;
+                        continue;
+                    } else {
+                        // Flag `k=1` on `OP_MUL` so runtime float quickening
+                        // knows `idx+1..=idx+3` is a jump-free `MMBIN; ADD/SUB; MMBIN`.
+                        exec[idx] = Instruction::new(i0.raw() | (1 << 15));
+                    }
                 }
                 // ADD ra rb rc ; MMBIN ; RETURN1 ra
                 if op0 == OP_ADD && op1 == OP_MMBIN && op2 == OP_RETURN1 && i2.arg_a() == i0.arg_a()
@@ -1067,9 +1071,11 @@ mod tests {
         ];
         let p = GcRef::new(p);
         assert!(verify_proto(&p, 0).is_ok());
-        let exec = p.exec_code_slice().expect("exec_code must be built");
+        let exec = p
+            .exec_code_cells(verified_mode_bit(0))
+            .expect("exec_code must be built");
         assert_eq!(exec.len(), p.code.len());
-        let ops: Vec<u32> = exec.iter().map(|i| i.raw() & 0x7F).collect();
+        let ops: Vec<u32> = exec.iter().map(|i| i.get().raw() & 0x7F).collect();
         assert_eq!(ops[0], OP_JMP);
         assert_eq!(ops[1], OP_GETUPVAL);
         assert_eq!(ops[2], OP_RETURN1);

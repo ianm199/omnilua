@@ -135,6 +135,10 @@ impl Trace for GlobalState {
             s.trace(m);
         }
 
+        for s in self.io_keys.iter().flatten() {
+            s.trace(m);
+        }
+
         self.memerrmsg.trace(m);
 
         for th in self.twups.iter() {

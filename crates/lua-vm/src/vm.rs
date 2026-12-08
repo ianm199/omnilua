@@ -3047,14 +3047,17 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b() as usize;
                         let key = *k_read(k_ptr, i.arg_c() as usize);
                         let uv = cl.upval(b);
-                        let hit = if uv.try_open_payload().is_none() {
-                            if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
-                                (uv.already_closed_value(), key)
-                            {
-                                tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a))
-                            } else {
-                                false
+                        let upv = match uv.try_open_payload() {
+                            None => Some(uv.already_closed_value()),
+                            Some((tid, idx)) if tid == state.cached_thread_id => {
+                                Some(state.stack[idx.0 as usize].val)
                             }
+                            Some(_) => None,
+                        };
+                        let hit = if let (Some(LuaValue::Table(tbl)), LuaValue::Str(ks)) =
+                            (upv, key)
+                        {
+                            tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a))
                         } else {
                             false
                         };
@@ -3159,20 +3162,23 @@ fn execute_inner<const HOOKED: bool>(
                             reg_ref(base_ptr, i.arg_c())
                         };
                         let uv = cl.upval(a);
-                        let hit = if uv.try_open_payload().is_none() {
-                            if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
-                                (uv.already_closed_value(), *key)
-                            {
-                                if tbl.try_update_nonnil_short_str(&s, rc_ref) {
-                                    if rc_ref.is_collectable() {
-                                        let rc_v = rc_ref.load();
-                                        state.gc_table_barrier_back(&tbl, &rc_v);
-                                        refresh_base_ptr!();
-                                    }
-                                    true
-                                } else {
-                                    false
+                        let upv = match uv.try_open_payload() {
+                            None => Some(uv.already_closed_value()),
+                            Some((tid, idx)) if tid == state.cached_thread_id => {
+                                Some(state.stack[idx.0 as usize].val)
+                            }
+                            Some(_) => None,
+                        };
+                        let hit = if let (Some(LuaValue::Table(tbl)), LuaValue::Str(s)) =
+                            (upv, *key)
+                        {
+                            if tbl.try_update_nonnil_short_str(&s, rc_ref) {
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
                                 }
+                                true
                             } else {
                                 false
                             }
@@ -4363,13 +4369,57 @@ fn execute_inner<const HOOKED: bool>(
                     // ── OP_TAILCALL ────────────────────────────────────────────
                     raw_op::TAILCALL => {
                         if !HOOKED && !i.test_k() && i.arg_c() == 0 {
-                            if let Some(callee_cl) =
-                                tailcall_lua_fast(state, ci, base, i.arg_a(), i.arg_b(), mode_bit)
-                            {
-                                cl = callee_cl;
-                                pc = code_base!();
-                                k_ptr = cl.proto.k.as_ptr();
-                                continue 'dispatch;
+                            let a = i.arg_a();
+                            let b = i.arg_b();
+                            match *reg_ref(base_ptr, a) {
+                                LuaValue::LuaFn(callee_cl) => {
+                                    if GcRef::ptr_eq(&callee_cl, &cl)
+                                        && !state.gc_check_needed
+                                        && !callee_cl.proto.is_vararg
+                                    {
+                                        let count = if b != 0 {
+                                            b
+                                        } else {
+                                            (state.top.0 as i32) - (base + a).0 as i32
+                                        };
+                                        if count > callee_cl.proto.numparams as i32
+                                            && count <= callee_cl.proto.maxstacksize as i32
+                                        {
+                                            for k in 1..count {
+                                                let v = reg_ref(base_ptr, a + k).load();
+                                                *reg_mut(base_ptr, k - 1) = v;
+                                            }
+                                            state.set_top_idx(base + (count - 1));
+                                            let frame = &mut state.call_info[ci.as_usize()];
+                                            if (frame.callstatus & crate::state::CIST_TAIL) == 0 {
+                                                frame.callstatus |= crate::state::CIST_TAIL;
+                                            }
+                                            pc = code_base!();
+                                            if (state.vm_flags & VM_FLAG_LEGACY_FOR) != 0 {
+                                                state.note_lua_tailcall(ci);
+                                            }
+                                            continue 'dispatch;
+                                        }
+                                    }
+                                    if let Some(next_cl) = tailcall_lua_fast(
+                                        state, ci, base, a, b, callee_cl, mode_bit,
+                                    ) {
+                                        cl = next_cl;
+                                        pc = code_base!();
+                                        k_ptr = cl.proto.k.as_ptr();
+                                        continue 'dispatch;
+                                    }
+                                }
+                                LuaValue::LightCFn(f) => {
+                                    let pc_idx = pc_to_idx(pc, code_base!());
+                                    match tailcall_c_fast(state, ci, base, a, b, f, pc_idx as u32)?
+                                    {
+                                        TailcallC::ReturnTo(prev) => break 'ret_handoff prev,
+                                        TailcallC::Done => break 'dispatch,
+                                        TailcallC::Fallback => {}
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         let pc_idx = pc_to_idx(pc, code_base!());
@@ -4995,7 +5045,10 @@ fn execute_inner<const HOOKED: bool>(
                             _ => {}
                         }
                     }
-                    crate::verify::QOP_SELF_CALL | crate::verify::QOP_SELF_LOADI_CALL
+                    crate::verify::QOP_SELF_CALL
+                    | crate::verify::QOP_SELF_LOADI_CALL
+                    | crate::verify::QOP_SELF_MOVE_CALL
+                    | crate::verify::QOP_SELF_MOVE2_CALL
                         if !HOOKED =>
                     {
                         let a = i.arg_a();
@@ -5016,7 +5069,20 @@ fn execute_inner<const HOOKED: bool>(
                                     if GcRef::ptr_eq(&idx_tbl, &mt) {
                                         mt.set_index_self();
                                     }
-                                    idx_tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a))
+                                    if idx_tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a)) {
+                                        true
+                                    } else if let Some(mt2) = idx_tbl.metatable() {
+                                        fast_get_short_str_mt(
+                                            idx_name,
+                                            idx_tbl,
+                                            mt2,
+                                            &ks,
+                                            reg_mut(base_ptr, a),
+                                        )
+                                        .is_none()
+                                    } else {
+                                        false
+                                    }
                                 } else {
                                     false
                                 }
@@ -5029,10 +5095,7 @@ fn execute_inner<const HOOKED: bool>(
                             false
                         };
                         if hit {
-                            if let LuaValue::LuaFn(
-                                callee_cl,
-                            ) = *reg_ref(base_ptr, a)
-                            {
+                            if let LuaValue::LuaFn(callee_cl) = *reg_ref(base_ptr, a) {
                                 if raw_op == crate::verify::QOP_SELF_CALL {
                                     let i2 = pc_read(pc);
                                     pc = pc.wrapping_add(1);
@@ -5042,7 +5105,7 @@ fn execute_inner<const HOOKED: bool>(
                                         2,
                                         i2.arg_c() as i32 - 1,
                                     );
-                                } else {
+                                } else if raw_op == crate::verify::QOP_SELF_LOADI_CALL {
                                     let i2 = pc_read(pc);
                                     *reg_mut(base_ptr, a + 2) = LuaValue::Int(i2.arg_s_bx() as i64);
                                     let i3 = pc_read(pc.wrapping_add(1));
@@ -5053,6 +5116,33 @@ fn execute_inner<const HOOKED: bool>(
                                         3,
                                         i3.arg_c() as i32 - 1,
                                     );
+                                } else if raw_op == crate::verify::QOP_SELF_MOVE_CALL {
+                                    let i2 = pc_read(pc);
+                                    let v1 = reg_ref(base_ptr, i2.arg_b()).load();
+                                    *reg_mut(base_ptr, a + 2) = v1;
+                                    let i3 = pc_read(pc.wrapping_add(1));
+                                    pc = pc.wrapping_add(2);
+                                    break 'call_handoff (
+                                        callee_cl,
+                                        base + a,
+                                        3,
+                                        i3.arg_c() as i32 - 1,
+                                    );
+                                } else {
+                                    let i2 = pc_read(pc);
+                                    let v1 = reg_ref(base_ptr, i2.arg_b()).load();
+                                    *reg_mut(base_ptr, a + 2) = v1;
+                                    let i3 = pc_read(pc.wrapping_add(1));
+                                    let v2 = reg_ref(base_ptr, i3.arg_b()).load();
+                                    *reg_mut(base_ptr, a + 3) = v2;
+                                    let i4 = pc_read(pc.wrapping_add(2));
+                                    pc = pc.wrapping_add(3);
+                                    break 'call_handoff (
+                                        callee_cl,
+                                        base + a,
+                                        4,
+                                        i4.arg_c() as i32 - 1,
+                                    );
                                 }
                             }
                         } else {
@@ -5060,6 +5150,63 @@ fn execute_inner<const HOOKED: bool>(
                             let key = k_read(k_ptr, i.arg_c() as usize).load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             self_miss(state, ci, pc_idx, base + b, rb_v, key, base + a)?;
+                            reload_base!();
+                        }
+                    }
+                    crate::verify::QOP_GETUPVAL_MOVE2_CALL if !HOOKED => {
+                        let a = i.arg_a();
+                        let b = i.arg_b() as usize;
+                        let uv = cl.upval(b);
+                        let v = match uv.try_open_payload() {
+                            None => uv.already_closed_value().load(),
+                            Some((tid, idx)) if tid == state.cached_thread_id => {
+                                state.stack[idx.0 as usize].val.load()
+                            }
+                            Some(_) => {
+                                let v = state.upvalue_get(&cl, b);
+                                refresh_base_ptr!();
+                                v
+                            }
+                        };
+                        *reg_mut(base_ptr, a) = v;
+                        if let LuaValue::LuaFn(callee_cl) = v {
+                            let i1 = pc_read(pc);
+                            let v1 = reg_ref(base_ptr, i1.arg_b()).load();
+                            *reg_mut(base_ptr, a + 1) = v1;
+                            let i2 = pc_read(pc.wrapping_add(1));
+                            let v2 = reg_ref(base_ptr, i2.arg_b()).load();
+                            *reg_mut(base_ptr, a + 2) = v2;
+                            let i3 = pc_read(pc.wrapping_add(2));
+                            pc = pc.wrapping_add(3);
+                            break 'call_handoff (
+                                callee_cl,
+                                base + a,
+                                3,
+                                i3.arg_c() as i32 - 1,
+                            );
+                        }
+                    }
+                    crate::verify::QOP_INCR_FIELD if !HOOKED => {
+                        let a = i.arg_a();
+                        let b = i.arg_b();
+                        let key = k_read(k_ptr, i.arg_c() as usize);
+                        let imm = pc_read(pc).arg_s_c() as i64;
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
+                            (*reg_ref(base_ptr, b), *key)
+                        {
+                            if let Some(next) = tbl.try_add_int_short_str(&ks, imm) {
+                                *reg_mut(base_ptr, a) = LuaValue::Int(next);
+                                pc = pc.wrapping_add(3);
+                                true
+                            } else {
+                                tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a))
+                            }
+                        } else {
+                            false
+                        };
+                        if !hit {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            get_field_miss(state, ci, pc_idx, base + b, key.load(), base + a)?;
                             reload_base!();
                         }
                     }
@@ -5305,6 +5452,7 @@ fn tailcall_lua_fast(
     base: StackIdx,
     a: i32,
     b: i32,
+    callee_cl: GcRef<lua_types::closure::LuaLClosure>,
     mode_bit: u8,
 ) -> Option<GcRef<lua_types::closure::LuaLClosure>> {
     if state.gc_check_needed {
@@ -5319,11 +5467,6 @@ fn tailcall_lua_fast(
     if b <= 0 {
         return None;
     }
-    let LuaValue::LuaFn(callee_cl) =
-        state.stack[src_start].val
-    else {
-        return None;
-    };
     let fsize = callee_cl.proto.maxstacksize as usize;
     let narg = b - 1;
     let new_ci_top = base + (fsize as i32);
@@ -5358,6 +5501,82 @@ fn tailcall_lua_fast(
         state.note_lua_tailcall(ci);
     }
     Some(callee_cl)
+}
+
+enum TailcallC {
+    ReturnTo(CallInfoIdx),
+    Done,
+    Fallback,
+}
+
+#[inline(never)]
+fn tailcall_c_fast(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    base: StackIdx,
+    a: i32,
+    b: i32,
+    f: lua_types::closure::LuaCFnPtr,
+    pc_idx: u32,
+) -> Result<TailcallC, LuaError> {
+    if state.gc_check_needed {
+        return Ok(TailcallC::Fallback);
+    }
+    let src_start = (base + a).0 as usize;
+    let b = if b != 0 {
+        b
+    } else {
+        state.top.0 as i32 - src_start as i32
+    };
+    if b <= 0 {
+        return Ok(TailcallC::Fallback);
+    }
+    let Some(cfunc) = state.resolve_bare_c_fn(f) else {
+        return Ok(TailcallC::Fallback);
+    };
+    let new_top_u = src_start + b as usize;
+    let c_top_u = new_top_u + crate::state::LUA_MINSTACK;
+    if c_top_u > state.stack_last.0 as usize {
+        return Ok(TailcallC::Fallback);
+    }
+    let Some(c_ci) = state.call_info[ci.as_usize()].next else {
+        return Ok(TailcallC::Fallback);
+    };
+    state.call_info[ci.as_usize()].set_saved_pc(pc_idx);
+    state.top = StackIdx(new_top_u as u32);
+    {
+        let c_frame = &mut state.call_info[c_ci.as_usize()];
+        c_frame.tailcalls = 0;
+        c_frame.func = StackIdx(src_start as u32);
+        c_frame.nresults = -1;
+        c_frame.callstatus = crate::state::CIST_C;
+        c_frame.call_metamethods = 0;
+        c_frame.top = StackIdx(c_top_u as u32);
+        c_frame.u.k = None;
+    }
+    state.ci = c_ci;
+    let n = cfunc(state)?;
+    if state.hookmask == 0 {
+        let frame = &state.call_info[ci.as_usize()];
+        let wanted = frame.nresults as i32;
+        let is_fresh = (frame.callstatus & crate::state::CIST_FRESH) != 0;
+        if !is_fresh && n == 1 && wanted == 1 {
+            let prev = frame
+                .previous
+                .expect("TAILCALL LightCFn: returning frame has no previous CallInfo");
+            let v = state.stack[state.top.0 as usize - 1].val.load();
+            state.stack[base.0 as usize - 1].val = v;
+            state.ci = prev;
+            state.top = base;
+            return Ok(TailcallC::ReturnTo(prev));
+        }
+    }
+    state.ci = ci;
+    state.poscall(ci, n as u32)?;
+    if state.hookmask != 0 {
+        state.refresh_vm_trap(ci);
+    }
+    Ok(TailcallC::Done)
 }
 
 #[cold]

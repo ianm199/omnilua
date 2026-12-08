@@ -1236,11 +1236,45 @@ impl Marker {
     /// Only `MarkOnly` snapshots use the `visited` hash set.
     #[inline]
     pub fn mark<T: Trace + 'static>(&mut self, gc: Gc<T>) {
-        let ptr: NonNull<GcBox<dyn Trace>> = gc.ptr;
+        let header = gc.header();
+        debug_assert!(
+            !header.flag(HDR_FREED),
+            "GC marker reached a quarantined (swept) object at {:#x}",
+            gc.identity()
+        );
         if T::has_children() {
-            self.mark_box(ptr, gc.header(), gc.identity());
+            match self.mode {
+                MarkerMode::Full => {
+                    if header.collected() && !header.color.get().is_white() {
+                        return;
+                    }
+                }
+                MarkerMode::FullFlag => {
+                    if (header.flags.get() & HDR_CYCLE_MARKED) != 0 {
+                        return;
+                    }
+                }
+                MarkerMode::Minor => {
+                    if header.collected() {
+                        let age = header.age.get();
+                        if !age.is_old() {
+                            if !header.color.get().is_white() {
+                                return;
+                            }
+                        } else if matches!(age, GcAge::Old) {
+                            self.stats.marked += 1;
+                            self.stats.marked_old += 1;
+                            return;
+                        }
+                    }
+                }
+                MarkerMode::MarkOnly => {}
+            }
+            let ptr: NonNull<GcBox<dyn Trace>> = gc.ptr;
+            self.mark_box(ptr, header, gc.identity());
         } else {
-            self.mark_leaf(ptr, gc.header(), gc.identity());
+            let ptr: NonNull<GcBox<dyn Trace>> = gc.ptr;
+            self.mark_leaf(ptr, header, gc.identity());
         }
     }
 
@@ -1640,7 +1674,9 @@ const GC_MIN_THRESHOLD: usize = 1024 * 1024;
 const FREELIST_ALIGN: usize = 8;
 const FREELIST_MAX_SIZE: usize = 128;
 const FREELIST_BUCKETS: usize = (FREELIST_MAX_SIZE / FREELIST_ALIGN) + 1;
-const FREELIST_BUCKET_CAP: u32 = 262_144;
+const SLAB_ALIGN: usize = 64;
+const SLAB_INITIAL_BYTES: usize = 16 * 1024;
+const SLAB_GROW_BYTES: usize = 64 * 1024;
 
 pub struct Heap {
     /// Head of the singly-linked allgc list (heap-owned objects not currently
@@ -1817,11 +1853,15 @@ pub struct Heap {
     /// [`scan_v51_finalizable`](Self::scan_v51_finalizable).
     v51_udata_roster: RefCell<Vec<std::rc::Rc<dyn Udata51Probe>>>,
     /// Intrusive per-size-class freelists for recycled `GcBox` allocations
-    /// (`align == 8`, `size <= 128`, `size % 8 == 0`). Each freed block stores
-    /// the next `*mut u8` pointer in its first word. Drained in `drop_all`.
+    /// carved from `slabs` (`align == 8`, `size <= 128`, `size % 8 == 0`).
+    /// Each freed block stores the next `*mut u8` pointer in its first word.
     freelist_heads: [Cell<*mut u8>; FREELIST_BUCKETS],
-    /// Current entry count per freelist bucket, capped at `FREELIST_BUCKET_CAP`.
-    freelist_counts: [Cell<u32>; FREELIST_BUCKETS],
+    /// Current bump cursor within the active slab for each size class.
+    slab_bump_cur: [Cell<*mut u8>; FREELIST_BUCKETS],
+    /// End cursor (exclusive) of the active slab for each size class.
+    slab_bump_end: [Cell<*mut u8>; FREELIST_BUCKETS],
+    /// All slab backing buffers owned by this heap; freed in `drop_all`.
+    slabs: RefCell<Vec<(*mut u8, std::alloc::Layout)>>,
 }
 
 impl Heap {
@@ -1896,7 +1936,9 @@ impl Heap {
             sweep_prev_next: Cell::new(None),
             v51_udata_roster: RefCell::new(Vec::new()),
             freelist_heads: std::array::from_fn(|_| Cell::new(std::ptr::null_mut())),
-            freelist_counts: std::array::from_fn(|_| Cell::new(0)),
+            slab_bump_cur: std::array::from_fn(|_| Cell::new(std::ptr::null_mut())),
+            slab_bump_end: std::array::from_fn(|_| Cell::new(std::ptr::null_mut())),
+            slabs: RefCell::new(Vec::new()),
         })
     }
 
@@ -1980,6 +2022,14 @@ impl Heap {
         }
     }
 
+    #[inline(always)]
+    const fn is_slab_layout(layout: std::alloc::Layout) -> bool {
+        layout.align() == FREELIST_ALIGN
+            && layout.size() >= std::mem::size_of::<*mut u8>()
+            && layout.size() <= FREELIST_MAX_SIZE
+            && (layout.size() % FREELIST_ALIGN) == 0
+    }
+
     #[inline]
     fn alloc_and_init_box<T, E>(
         &self,
@@ -1989,42 +2039,68 @@ impl Heap {
         init: impl FnOnce(&mut std::mem::MaybeUninit<T>) -> Result<usize, E>,
     ) -> Result<(NonNull<GcBox<T>>, usize), E> {
         let layout = std::alloc::Layout::new::<GcBox<T>>();
-        struct RawAllocGuard {
+        struct RawAllocGuard<'a> {
+            heap: &'a Heap,
             raw: *mut u8,
             layout: std::alloc::Layout,
         }
-        impl Drop for RawAllocGuard {
+        impl Drop for RawAllocGuard<'_> {
             fn drop(&mut self) {
-                // SAFETY: `self.raw` was allocated with `self.layout` by the global allocator.
-                unsafe { std::alloc::dealloc(self.raw, self.layout) };
+                // SAFETY: `self.raw` was carved from a slab when `is_slab_layout`
+                // holds, or allocated with `self.layout` from the global allocator.
+                unsafe {
+                    if Heap::is_slab_layout(self.layout) {
+                        let bucket = self.layout.size() / FREELIST_ALIGN;
+                        *(self.raw as *mut *mut u8) = self.heap.freelist_heads[bucket].get();
+                        self.heap.freelist_heads[bucket].set(self.raw);
+                    } else {
+                        std::alloc::dealloc(self.raw, self.layout);
+                    }
+                }
             }
         }
         // SAFETY: `GcBox<T>` is non-zero-sized (`GcHeader` is 16/24 bytes).
-        // When `layout` matches a freelist size class (compile-time constant
-        // per `T`), we pop a recycled block whose first word holds the next
-        // link; otherwise we allocate fresh from the global allocator.
-        // `RawAllocGuard` frees raw storage if `init` returns `Err` or unwinds;
-        // both fields are initialized before `forget(guard)`.
+        // Slab-sized layouts pop from `freelist_heads[bucket]` or bump-carve
+        // from a 64-byte-aligned slab owned by `self.slabs`; larger layouts
+        // allocate from the global allocator. `RawAllocGuard` recycles or frees
+        // raw storage if `init` returns `Err` or unwinds; both fields are
+        // initialized before `forget(guard)`.
         unsafe {
-            let raw = if layout.align() == FREELIST_ALIGN
-                && layout.size() >= std::mem::size_of::<*mut u8>()
-                && layout.size() <= FREELIST_MAX_SIZE
-                && (layout.size() % FREELIST_ALIGN) == 0
-            {
+            let raw = if Self::is_slab_layout(layout) {
                 let bucket = layout.size() / FREELIST_ALIGN;
                 let head = self.freelist_heads[bucket].get();
                 if !head.is_null() {
                     let next_free = *(head as *const *mut u8);
                     self.freelist_heads[bucket].set(next_free);
-                    self.freelist_counts[bucket]
-                        .set(self.freelist_counts[bucket].get().saturating_sub(1));
                     head
                 } else {
-                    let p = std::alloc::alloc(layout);
-                    if p.is_null() {
-                        std::alloc::handle_alloc_error(layout);
+                    let cur = self.slab_bump_cur[bucket].get();
+                    let end = self.slab_bump_end[bucket].get();
+                    if cur != end {
+                        self.slab_bump_cur[bucket].set(cur.add(layout.size()));
+                        cur
+                    } else {
+                        let mut slabs = self.slabs.borrow_mut();
+                        let slab_bytes = if slabs.len() < 8 {
+                            SLAB_INITIAL_BYTES
+                        } else {
+                            SLAB_GROW_BYTES
+                        };
+                        let slab_layout = std::alloc::Layout::from_size_align(
+                            slab_bytes,
+                            SLAB_ALIGN.max(layout.align()),
+                        )
+                        .expect("valid slab layout");
+                        let slab = std::alloc::alloc(slab_layout);
+                        if slab.is_null() {
+                            std::alloc::handle_alloc_error(slab_layout);
+                        }
+                        slabs.push((slab, slab_layout));
+                        let usable = (slab_bytes / layout.size()) * layout.size();
+                        self.slab_bump_cur[bucket].set(slab.add(layout.size()));
+                        self.slab_bump_end[bucket].set(slab.add(usable));
+                        slab
                     }
-                    p
                 }
             } else {
                 let p = std::alloc::alloc(layout);
@@ -2033,7 +2109,11 @@ impl Heap {
                 }
                 p
             };
-            let guard = RawAllocGuard { raw, layout };
+            let guard = RawAllocGuard {
+                heap: self,
+                raw,
+                layout,
+            };
             let box_ptr = raw as *mut GcBox<T>;
             let val_slot = &mut *(std::ptr::addr_of_mut!((*box_ptr).value)
                 as *mut std::mem::MaybeUninit<T>);
@@ -2136,20 +2216,12 @@ impl Heap {
     #[cold]
     #[inline(never)]
     pub fn allocate_uncollected<T: Trace + 'static>(&self, value: T) -> Gc<T> {
-        self.assert_open();
-        let size = std::mem::size_of::<GcBox<T>>();
-        let boxed = Box::new(GcBox {
-            header: GcHeader::new_white(size, self.current_white.get(), HDR_HEAP_OWNED),
-            value,
-        });
-        boxed.header.next.set(self.uncollected.get());
-        let raw: *mut GcBox<T> = Box::into_raw(boxed);
-        let ptr: NonNull<GcBox<T>> = NonNull::new(raw).expect("Box::into_raw is non-null");
-        let dyn_ptr: NonNull<GcBox<dyn Trace>> = ptr;
-        self.uncollected.set(Some(dyn_ptr));
-        Gc {
-            ptr,
-            _marker: PhantomData,
+        match self.try_allocate_uncollected_init::<T, std::convert::Infallible>(|slot| {
+            slot.write(value);
+            Ok(0)
+        }) {
+            Ok(gc) => gc,
+            Err(never) => match never {},
         }
     }
 
@@ -2337,26 +2409,16 @@ impl Heap {
         } else {
             // SAFETY: the caller unlinked `ptr` from its owner list, so no
             // heap chain reaches it. We drop `GcBox<dyn Trace>` in place and
-            // either recycle the raw storage onto the matching size-class
-            // freelist or deallocate it through the global allocator.
+            // recycle slab-backed storage onto the matching size-class freelist
+            // or deallocate non-slab storage through the global allocator.
             unsafe {
                 let layout = std::alloc::Layout::for_value(ptr.as_ref());
                 std::ptr::drop_in_place(ptr.as_ptr());
                 let raw = ptr.as_ptr() as *mut u8;
-                if layout.align() == FREELIST_ALIGN
-                    && layout.size() >= std::mem::size_of::<*mut u8>()
-                    && layout.size() <= FREELIST_MAX_SIZE
-                    && (layout.size() % FREELIST_ALIGN) == 0
-                {
+                if Self::is_slab_layout(layout) {
                     let bucket = layout.size() / FREELIST_ALIGN;
-                    let count = self.freelist_counts[bucket].get();
-                    if count < FREELIST_BUCKET_CAP {
-                        *(raw as *mut *mut u8) = self.freelist_heads[bucket].get();
-                        self.freelist_heads[bucket].set(raw);
-                        self.freelist_counts[bucket].set(count + 1);
-                    } else {
-                        std::alloc::dealloc(raw, layout);
-                    }
+                    *(raw as *mut *mut u8) = self.freelist_heads[bucket].get();
+                    self.freelist_heads[bucket].set(raw);
                 } else {
                     std::alloc::dealloc(raw, layout);
                 }
@@ -3311,13 +3373,14 @@ impl Heap {
             Some(p) => p,
             None => return 0,
         };
+        let mut finished = false;
         while budget > 0 {
             let prev_cell = unsafe { prev_next_ptr.as_ref() };
             let cursor = prev_cell.get();
             let ptr = match cursor {
                 Some(p) => p,
                 None => {
-                    self.sweep_prev_next.set(None);
+                    finished = true;
                     break;
                 }
             };
@@ -3339,7 +3402,9 @@ impl Heap {
                 let size = header.size();
                 freed_bytes += size;
                 freed_count += 1;
-                self.correct_generation_pointers(ptr, next);
+                if !flag_mark {
+                    self.correct_generation_pointers(ptr, next);
+                }
                 self.remove_allocation_token(ptr.as_ptr() as *const () as usize);
                 self.release_box(ptr);
             } else {
@@ -3356,11 +3421,12 @@ impl Heap {
                     header.color.set(current_white);
                 }
                 prev_next_ptr = NonNull::from(&header.next);
-                self.sweep_prev_next.set(Some(prev_next_ptr));
             }
             work += 1;
             budget -= 1;
         }
+        self.sweep_prev_next
+            .set(if finished { None } else { Some(prev_next_ptr) });
         if freed_count > 0 {
             self.objects
                 .set(self.objects.get().saturating_sub(freed_count));
@@ -3777,42 +3843,41 @@ impl Heap {
 
     fn drain_freelists(&self) {
         for bucket in 1..FREELIST_BUCKETS {
-            let mut cursor = self.freelist_heads[bucket].replace(std::ptr::null_mut());
-            self.freelist_counts[bucket].set(0);
-            if cursor.is_null() {
-                continue;
-            }
-            let layout =
-                std::alloc::Layout::from_size_align(bucket * FREELIST_ALIGN, FREELIST_ALIGN)
-                    .expect("valid freelist layout");
-            // SAFETY: every block on `freelist_heads[bucket]` was allocated with
-            // `layout` from the global allocator and its first word holds the
-            // next freelist pointer.
-            unsafe {
-                while !cursor.is_null() {
-                    let next = *(cursor as *const *mut u8);
-                    std::alloc::dealloc(cursor, layout);
-                    cursor = next;
-                }
+            self.freelist_heads[bucket].set(std::ptr::null_mut());
+            self.slab_bump_cur[bucket].set(std::ptr::null_mut());
+            self.slab_bump_end[bucket].set(std::ptr::null_mut());
+        }
+        let slabs = std::mem::take(&mut *self.slabs.borrow_mut());
+        // SAFETY: every `(ptr, layout)` in `slabs` was allocated from the
+        // global allocator in `alloc_and_init_box`, and every box carved from
+        // these slabs has already been dropped in `drop_all`.
+        unsafe {
+            for (ptr, layout) in slabs {
+                std::alloc::dealloc(ptr, layout);
             }
         }
     }
 
     /// Free every box on one owner list, returning whether any box was freed.
-    /// A payload `Drop` run by the `Box::from_raw` here may relink a fresh box
-    /// onto this same list head; `next` is read before the drop so the local
-    /// walk is unaffected, and the fresh box is caught by a later drain pass in
-    /// [`drop_all`](Self::drop_all).
+    /// A payload `Drop` run here may relink a fresh box onto this same list
+    /// head; `next` is read before the drop so the local walk is unaffected,
+    /// and the fresh box is caught by a later drain pass in [`drop_all`](Self::drop_all).
     fn drop_list(&self, list: &Cell<Option<NonNull<GcBox<dyn Trace>>>>) -> bool {
         let mut cursor = list.get();
         list.set(None);
         let mut freed = false;
         while let Some(ptr) = cursor {
             freed = true;
-            // SAFETY: same chain invariant as full_collect's sweep.
+            // SAFETY: same chain invariant as full_collect's sweep. Slab-sized
+            // boxes are dropped in place and their backing slabs are freed in
+            // `drain_freelists`; non-slab boxes are deallocated directly.
             let next = unsafe {
                 let next = (*ptr.as_ptr()).header.next.get();
-                let _ = Box::from_raw(ptr.as_ptr());
+                let layout = std::alloc::Layout::for_value(ptr.as_ref());
+                std::ptr::drop_in_place(ptr.as_ptr());
+                if !Self::is_slab_layout(layout) {
+                    std::alloc::dealloc(ptr.as_ptr() as *mut u8, layout);
+                }
                 next
             };
             cursor = next;

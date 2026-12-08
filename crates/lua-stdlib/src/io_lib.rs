@@ -43,15 +43,14 @@ use lua_vm::state::{InputHook, OutputHook};
 /// for why the stream lives here rather than inside the userdata payload).
 /// Entries are inserted by `new_pre_file` and never removed individually —
 /// a leak bounded by the owning VM's lifetime per `PORTING.md` §2 #4.
-type LStreamMap = RefCell<HashMap<usize, Rc<RefCell<LStream>>>>;
+struct IoStreamStore {
+    streams: HashMap<usize, Rc<RefCell<LStream>>>,
+    last_id: usize,
+    last_stream: Option<Rc<RefCell<LStream>>>,
+}
 
-/// Fetch this VM's `LStream` side table from [`GlobalState::io_streams`],
-/// lazily installing an empty map on first use. The table is per-VM state
-/// (issue #317): a process-wide `thread_local!` outlived the VMs that filled
-/// it, retaining one dead `LStream` per file userdata whose identity address
-/// was never reused — the leak canary's per-iteration VM-churn growth.
-///
-/// [`GlobalState::io_streams`]: lua_vm::state::GlobalState::io_streams
+type LStreamMap = RefCell<IoStreamStore>;
+
 fn lstream_registry(state: &LuaState) -> Rc<LStreamMap> {
     let installed = state.global().io_streams.clone();
     match installed {
@@ -59,7 +58,11 @@ fn lstream_registry(state: &LuaState) -> Rc<LStreamMap> {
             .downcast::<LStreamMap>()
             .expect("GlobalState::io_streams holds the io LStream side table"),
         None => {
-            let fresh: Rc<LStreamMap> = Rc::new(RefCell::new(HashMap::new()));
+            let fresh: Rc<LStreamMap> = Rc::new(RefCell::new(IoStreamStore {
+                streams: HashMap::new(),
+                last_id: 0,
+                last_stream: None,
+            }));
             state.global_mut().io_streams = Some(fresh.clone());
             fresh
         }
@@ -68,14 +71,28 @@ fn lstream_registry(state: &LuaState) -> Rc<LStreamMap> {
 
 fn register_lstream(state: &LuaState, ud_id: usize, lstream: LStream) -> Rc<RefCell<LStream>> {
     let cell = Rc::new(RefCell::new(lstream));
-    lstream_registry(state)
-        .borrow_mut()
-        .insert(ud_id, cell.clone());
+    let reg = lstream_registry(state);
+    let mut store = reg.borrow_mut();
+    store.streams.insert(ud_id, cell.clone());
+    store.last_id = ud_id;
+    store.last_stream = Some(cell.clone());
     cell
 }
 
 fn lookup_lstream(state: &LuaState, ud_id: usize) -> Option<Rc<RefCell<LStream>>> {
-    lstream_registry(state).borrow().get(&ud_id).cloned()
+    let reg = lstream_registry(state);
+    let mut store = reg.borrow_mut();
+    if store.last_id == ud_id {
+        if let Some(rc) = store.last_stream.as_ref() {
+            return Some(rc.clone());
+        }
+    }
+    let found = store.streams.get(&ud_id).cloned();
+    if let Some(rc) = found.as_ref() {
+        store.last_id = ud_id;
+        store.last_stream = Some(rc.clone());
+    }
+    found
 }
 
 // ── Constants ────────────────────────────────────────────────────────────────
@@ -270,8 +287,8 @@ impl LuaFileHandle for StdStreamHandle {
         }
     }
     fn flush(&mut self) -> io::Result<()> {
-        if self.output_hook.is_some() {
-            return Ok(());
+        if let Some(write_fn) = self.output_hook {
+            return write_fn(&[]);
         }
 
         #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
@@ -1570,16 +1587,44 @@ fn g_read(
 /// backing `Rc<RefCell<LStream>>`. Errors if the slot holds a closed handle
 /// or a value that is not a registered file userdata.
 ///
+fn cached_io_key(
+    state: &mut LuaState,
+    slot: usize,
+    bytes: &[u8],
+) -> Result<lua_types::GcRef<lua_types::LuaString>, LuaError> {
+    if let Some(s) = state.global().io_keys[slot] {
+        return Ok(s);
+    }
+    let s = state.intern_str(bytes)?;
+    state.global_mut().io_keys[slot] = Some(s);
+    Ok(s)
+}
+
 fn get_io_file_val_and_rc(
     state: &mut LuaState,
     key: &[u8],
 ) -> Result<(LuaValue, Rc<RefCell<LStream>>), LuaError> {
-    state.registry_get(key)?;
-    let val = state.value_at(-1);
-    let ud_id = state
-        .test_arg_userdata(-1, LUA_FILE_HANDLE)
-        .map(|ud| ud.identity());
-    state.pop_n(1);
+    let key_slot = if key == IO_OUTPUT_KEY { 0 } else { 1 };
+    let key_str = cached_io_key(state, key_slot, key)?;
+    let mt_key = cached_io_key(state, 2, LUA_FILE_HANDLE)?;
+    let (val, expected_mt) = {
+        let g = state.global();
+        if let LuaValue::Table(reg) = g.l_registry {
+            (reg.get_short_str(&key_str), reg.get_short_str(&mt_key))
+        } else {
+            (LuaValue::Nil, LuaValue::Nil)
+        }
+    };
+    let ud_id = match (&val, &expected_mt) {
+        (LuaValue::UserData(ud), LuaValue::Table(mt))
+            if ud
+                .metatable()
+                .is_some_and(|u_mt| lua_types::GcRef::ptr_eq(&u_mt, mt)) =>
+        {
+            Some(ud.identity())
+        }
+        _ => None,
+    };
     let label = &key[IO_PREFIX_LEN..];
     let id = ud_id.ok_or_else(|| {
         LuaError::runtime(format_args!(

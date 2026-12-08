@@ -412,13 +412,20 @@ pub(crate) fn setmetatable_fn(state: &mut LuaState) -> Result<usize, LuaError> {
             (state.stack[base].val, state.stack[base + 1].val)
         {
             if !tbl.has_metatable() {
-                if let Some(idx_name) = state.cached_tm_index {
-                    if mt.is_only_short_str_key(&idx_name) {
-                        state.gc().obj_barrier(&tbl, &mt);
-                        tbl.set_metatable_known_strong(Some(mt));
-                        state.set_top(lua_types::StackIdx((base + 1) as u32));
-                        return Ok(1);
-                    }
+                let fast_strong = state
+                    .cached_tm_index
+                    .is_some_and(|idx_name| mt.is_only_short_str_key(&idx_name))
+                    || state
+                        .cached_tm_gc
+                        .zip(state.cached_tm_mode)
+                        .is_some_and(|(gc_name, mode_name)| {
+                            mt.has_no_gc_or_mode_cached(&gc_name, &mode_name)
+                        });
+                if fast_strong {
+                    state.gc().obj_barrier(&tbl, &mt);
+                    tbl.set_metatable_known_strong(Some(mt));
+                    state.set_top(lua_types::StackIdx((base + 1) as u32));
+                    return Ok(1);
                 }
             }
         }

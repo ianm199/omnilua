@@ -1761,6 +1761,10 @@ pub struct GlobalState {
     /// never-before-seen address.
     pub io_streams: Option<std::rc::Rc<dyn std::any::Any>>,
 
+    /// Cached interned registry keys for `io` (`_IO_output`, `_IO_input`, `FILE*`),
+    /// rooted by `GlobalState::trace`.
+    pub io_keys: [Option<GcRef<LuaString>>; 3],
+
     /// Hook for removing a file. Set by `lua-cli` since `std::fs` is
     /// banned in `lua-stdlib`. `None` causes `os.remove` to return an error.
     pub file_remove_hook: Option<FileRemoveHook>,
@@ -2466,6 +2470,8 @@ pub struct LuaState {
     /// Cached `"__index"` tag-method string (`GlobalState.tmname[Index]`),
     /// avoiding a `RefCell<GlobalState>` borrow on every metatable lookup.
     pub cached_tm_index: Option<GcRef<LuaString>>,
+    pub cached_tm_gc: Option<GcRef<LuaString>>,
+    pub cached_tm_mode: Option<GcRef<LuaString>>,
 
     /// Active hook-trap latch mirrored from the current Lua frame so
     /// `vm::execute` does not keep a live `trap` local in the dispatch loop.
@@ -4513,7 +4519,11 @@ impl LuaState {
     /// companion for call sites that invoke `gc().check_step()` directly.
     /// Zero cost when no collection is due.
     pub fn gc_pre_collect_clear(&mut self) {
-        if self.global().heap.would_collect() {
+        let should_clear = {
+            let g = self.global();
+            g.is_gc_running() && g.heap.would_collect()
+        };
+        if should_clear {
             self.gc_clear_dead_stack_tails();
         }
     }
@@ -6569,6 +6579,8 @@ pub fn new_thread(state: &mut LuaState, initial_body: Option<LuaValue>) -> Resul
         cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
         cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
         cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
+        cached_tm_gc: global_rc.borrow().tmname.get(TagMethod::Gc as usize).copied(),
+        cached_tm_mode: global_rc.borrow().tmname.get(TagMethod::Mode as usize).copied(),
         vm_trap: false,
         vm_flags: 0,
     };
@@ -6735,6 +6747,7 @@ pub fn new_state() -> Option<LuaState> {
         temp_name_hook: None,
         popen_hook: None,
         io_streams: None,
+        io_keys: [None; 3],
         file_remove_hook: None,
         file_rename_hook: None,
         os_execute_hook: None,
@@ -6857,6 +6870,8 @@ pub fn new_state() -> Option<LuaState> {
         cached_ipairs_aux_id: global_rc.borrow().ipairs_aux_id.unwrap_or(usize::MAX),
         cached_ipairs_aux_raw_id: global_rc.borrow().ipairs_aux_raw_id.unwrap_or(usize::MAX),
         cached_tm_index: global_rc.borrow().tmname.get(TagMethod::Index as usize).copied(),
+        cached_tm_gc: global_rc.borrow().tmname.get(TagMethod::Gc as usize).copied(),
+        cached_tm_mode: global_rc.borrow().tmname.get(TagMethod::Mode as usize).copied(),
         vm_trap: false,
         vm_flags: 0,
     };

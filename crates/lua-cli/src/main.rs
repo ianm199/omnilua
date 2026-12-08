@@ -490,18 +490,26 @@ fn file_open_hook(filename: &[u8], mode: &[u8]) -> io::Result<Box<dyn LuaFileHan
 fn stdout_hook(bytes: &[u8]) -> io::Result<()> {
     let stdout = std::io::stdout();
     let mut handle = stdout.lock();
-    handle.write_all(bytes)?;
-    handle.flush()
+    if bytes.is_empty() {
+        handle.flush()
+    } else {
+        handle.write_all(bytes)
+    }
 }
 
 fn stderr_hook(bytes: &[u8]) -> io::Result<()> {
     let stderr = std::io::stderr();
     let mut handle = stderr.lock();
-    handle.write_all(bytes)?;
-    handle.flush()
+    if bytes.is_empty() {
+        handle.flush()
+    } else {
+        handle.write_all(bytes)?;
+        handle.flush()
+    }
 }
 
 fn stdin_hook(buf: &mut [u8]) -> io::Result<usize> {
+    let _ = std::io::stdout().flush();
     std::io::stdin().lock().read(buf)
 }
 
@@ -712,6 +720,7 @@ fn shell_command(cmd_str: &str) -> std::process::Command {
 }
 
 fn os_execute_hook(cmd: &[u8]) -> Result<OsExecuteResult, LuaError> {
+    let _ = std::io::stdout().flush();
     let cmd_str = std::str::from_utf8(cmd)
         .map_err(|_| LuaError::runtime(format_args!("os.execute command not valid UTF-8")))?;
     let status = shell_command(cmd_str)
@@ -872,6 +881,7 @@ impl Drop for PopenFile {
 }
 
 fn popen_hook(cmd: &[u8], mode: &[u8]) -> Result<Box<dyn LuaFileHandle>, LuaError> {
+    let _ = std::io::stdout().flush();
     PopenFile::spawn(cmd, mode)
         .map(|p| Box::new(p) as Box<dyn LuaFileHandle>)
         .map_err(|err| {
@@ -1763,6 +1773,8 @@ fn main() -> ExitCode {
 
         Ok(code)
     }));
+
+    let _ = std::io::stdout().flush();
 
     match result {
         Ok(Ok(code)) => ExitCode::from(code as u8),

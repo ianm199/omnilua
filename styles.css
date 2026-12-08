@@ -443,47 +443,34 @@ footer .colophon em { font-style: italic; color: var(--ink-soft); }
 .post-sec .note p { margin: 0; font-size: 16px; }
 .post-sec .note .nl { font-family: var(--mono); font-size: 11px; letter-spacing: 0.08em; text-transform: uppercase; color: var(--accent); display: block; margin-bottom: 5px; }
 
-/* Dual comparison bar rows (Wave 7 vs Wave 13, or cycles vs instructions) */
-.dual-row { display: grid; grid-template-columns: 196px 1fr 196px; align-items: center; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
+/* Dual comparison bar rows (cycles vs instructions) */
+.dual-row { display: grid; grid-template-columns: 196px 1fr 176px; align-items: center; gap: 14px; padding: 7px 0; border-bottom: 1px solid var(--rule); }
 .dual-row .bl { font-family: var(--mono); font-size: 13px; color: var(--ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dual-row .bl .stag { color: var(--faint); font-size: 10.5px; margin-left: 5px; text-transform: uppercase; }
 .dual-track { position: relative; height: 22px; background: var(--paper-2); border-radius: 2px; overflow: hidden; }
 .dual-track .par { position: absolute; top: 0; bottom: 0; width: 1.5px; background: var(--accent); opacity: 0.72; z-index: 3; }
-.dual-track .bar-top { position: absolute; top: 2px; height: 6px; border-radius: 1.5px; background: var(--faint); opacity: 0.65; z-index: 1; }
+.dual-track .bar-top { position: absolute; top: 2px; height: 6px; border-radius: 1.5px; background: #2f6a72; opacity: 0.75; z-index: 1; }
 .dual-track .bar-bot { position: absolute; bottom: 2px; height: 10px; border-radius: 1.5px; background: var(--ink-soft); z-index: 2; }
+.dual-track .bar-bot.solo { top: 4px; bottom: 4px; height: auto; }
 .dual-track .bar-bot.win { background: var(--good); }
 .dual-track .bar-bot.slow { background: var(--accent); }
 .dual-vals { font-family: var(--mono); font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); }
 .dual-vals b { color: var(--ink); font-weight: 600; }
 .dual-vals b.win { color: var(--good); }
 .dual-vals b.slow { color: var(--accent); }
-.dpill { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 10.5px; font-weight: 500; margin-left: 6px; background: var(--paper-3); color: var(--muted); }
-.dpill.good { background: var(--good-wash); color: var(--good); }
-.dpill.warn { background: var(--accent-wash); color: var(--accent-deep); }
-@media (max-width: 720px) { .dual-row { grid-template-columns: 122px 1fr 126px; gap: 8px; } .dual-row .bl, .dual-vals { font-size: 11px; } .dpill { display: none; } }
+@media (max-width: 720px) { .dual-row { grid-template-columns: 122px 1fr 122px; gap: 8px; } .dual-row .bl, .dual-vals { font-size: 11px; } }
 
-/* Wave engineering ledger cards */
-.wave-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1px; background: var(--rule-strong); border: 1px solid var(--rule-strong); border-radius: 3px; overflow: hidden; margin-top: 24px; }
-.wave-card { background: var(--paper-2); padding: 20px 18px; display: flex; flex-direction: column; gap: 8px; }
-.wave-card .wc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; }
-.wave-card .wc-title { font-family: var(--serif-display); font-weight: 600; font-size: 19px; color: var(--ink); }
-.wave-card .wc-pr { font-family: var(--mono); font-size: 11.5px; color: var(--accent); background: none; }
-.wave-card .wc-stat { font-family: var(--mono); font-size: 12px; color: var(--good); }
-.wave-card p { font-size: 14.5px; line-height: 1.52; color: var(--ink-soft); margin: 0; max-width: none; }
-.wave-card code { font-family: var(--mono); font-size: 12px; background: var(--paper); padding: 1px 4px; border-radius: 2px; color: var(--ink); }
-@media (max-width: 920px) { .wave-grid { grid-template-columns: repeat(2, 1fr); } }
-@media (max-width: 580px) { .wave-grid { grid-template-columns: 1fr; } }
+/* Code snippets inside blog posts */
+.post-sec .codeblock { margin: 22px 0 26px; max-width: 780px; }
+.post-sec .codeblock pre { font-size: 13px; line-height: 1.62; }
+.post-sec .codeblock .cb-head .lang { float: right; color: var(--faint); text-transform: none; letter-spacing: 0; }
+.post-sec .codeblock .str { color: var(--good); }
+.post-sec .codeblock .num { color: #2f6a72; }
 
-/* Scrollable numeric data table */
-.table-scroll { overflow-x: auto; border: 1px solid var(--rule-strong); border-radius: 3px; background: var(--paper-2); margin-top: 16px; }
-.data-tbl { width: 100%; border-collapse: collapse; font-family: var(--mono); font-size: 12.5px; font-variant-numeric: tabular-nums; }
-.data-tbl th, .data-tbl td { text-align: right; padding: 9px 12px; border-bottom: 1px solid var(--rule); white-space: nowrap; }
-.data-tbl th:first-child, .data-tbl td:first-child { text-align: left; }
-.data-tbl thead th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); background: var(--paper-3); border-bottom: 1px solid var(--rule-strong); font-weight: 500; }
-.data-tbl tbody tr:hover { background: var(--paper); }
-.data-tbl tbody tr.sum-row { background: var(--paper-3); font-weight: 600; color: var(--ink); }
-.data-tbl td.win { color: var(--good); font-weight: 600; }
-.data-tbl td.slow { color: var(--accent); }
+/* Scatter plot quadrant labels */
+.quad-label { fill: var(--faint); font-family: var(--mono); font-size: 10.5px; letter-spacing: 0.04em; text-transform: uppercase; }
+.dot-label { fill: var(--ink-soft); font-family: var(--mono); font-size: 11px; pointer-events: none; }
+.diag-line { stroke: var(--rule-strong); stroke-width: 1; stroke-dasharray: 3 4; }
 
 /* ── load-in animation (restrained, staggered) ───────────────────────── */
 @media (prefers-reduced-motion: no-preference) {

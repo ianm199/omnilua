@@ -89,7 +89,10 @@ const INDEX_IS_SELF: u8 = 1 << 2;
 /// Bit 3 of `weak_mode`: caches that this table has neither a `__gc` nor a
 /// `__mode` entry. Cleared on any string-key mutation or weak pruning.
 const NO_GC_OR_MODE: u8 = 1 << 3;
-const MT_CACHE_MASK: u8 = INDEX_IS_SELF | NO_GC_OR_MODE;
+/// Bit 4 of `weak_mode`: caches that this table has no `__newindex` entry.
+/// Cleared on any string-key mutation or weak pruning.
+const NO_NEWINDEX: u8 = 1 << 4;
+const MT_CACHE_MASK: u8 = INDEX_IS_SELF | NO_GC_OR_MODE | NO_NEWINDEX;
 
 // ── TableFlags ─────────────────────────────────────────────────────────────────
 
@@ -553,20 +556,24 @@ fn pow2_array_bucket(len: usize) -> Option<usize> {
 }
 
 #[inline]
+fn pop_array_slice_unfilled(len: usize) -> Option<Box<[LuaValue]>> {
+    if len <= ARRAY_POOL_MAX_LEN {
+        SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop())
+    } else if let Some(b) = pow2_array_bucket(len) {
+        POW2_ARRAY_POOL.with(|pool| pool.borrow_mut()[b].pop())
+    } else {
+        None
+    }
+}
+
+#[inline]
 fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
     if len == 0 {
         return Box::default();
     }
-    if len <= ARRAY_POOL_MAX_LEN {
-        if let Some(mut buf) = SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop()) {
-            buf.fill(LuaValue::Nil);
-            return buf;
-        }
-    } else if let Some(b) = pow2_array_bucket(len) {
-        if let Some(mut buf) = POW2_ARRAY_POOL.with(|pool| pool.borrow_mut()[b].pop()) {
-            buf.fill(LuaValue::Nil);
-            return buf;
-        }
+    if let Some(mut buf) = pop_array_slice_unfilled(len) {
+        buf.fill(LuaValue::Nil);
+        return buf;
     }
     vec![LuaValue::Nil; len].into_boxed_slice()
 }
@@ -1061,8 +1068,32 @@ impl TableInner {
     /// `alimit` bookkeeping and any re-insertion of displaced keys, exactly
     /// as with the prior `Vec` code.
     fn set_array_size(&mut self, new_size: usize) {
+        let old_len = self.array.len();
+        if new_size == old_len {
+            return;
+        }
+        if new_size == 0 {
+            let old = std::mem::take(&mut self.array);
+            recycle_array_slice(old);
+            return;
+        }
+        if let Some(mut buf) = pop_array_slice_unfilled(new_size) {
+            let old = std::mem::take(&mut self.array);
+            let keep = old_len.min(new_size);
+            if keep > 0 {
+                buf[..keep].copy_from_slice(&old[..keep]);
+            }
+            if new_size > keep {
+                buf[keep..].fill(LuaValue::Nil);
+            }
+            if old_len > 0 {
+                recycle_array_slice(old);
+            }
+            self.array = buf;
+            return;
+        }
         let old = std::mem::take(&mut self.array);
-        let keep = old.len().min(new_size);
+        let keep = old_len.min(new_size);
         let mut survivors = old.into_vec();
         survivors.truncate(keep);
         survivors.reserve_exact(new_size - keep);
@@ -1639,10 +1670,16 @@ impl TableInner {
         &mut self,
         key: &GcRef<LuaString>,
         value: &LuaValue,
-        can_insert_empty: impl FnOnce() -> bool,
+        self_addr: usize,
+        is_young_white: impl FnOnce() -> bool,
     ) -> bool {
         debug_assert!(key.is_short());
+        let no_newindex = |mt: Option<GcRef<LuaTable>>| match mt {
+            None => true,
+            Some(m) => ((&*m as *const LuaTable) as usize) != self_addr && m.has_no_newindex(),
+        };
         let arr_len = self.array.len();
+        let mt = self.metatable;
         let nodes = &mut *self.node;
         let len = nodes.len();
         if len == 0 {
@@ -1654,7 +1691,7 @@ impl TableInner {
         let node = &mut nodes[mp];
         if let Some(ks) = node.key_short_str() {
             if lua_string_content_eq_with_hash(&ks, key, kh) {
-                if node.val_is_nil() {
+                if node.val_is_nil() && !no_newindex(mt) {
                     return false;
                 }
                 node.set_value(value.load());
@@ -1664,7 +1701,8 @@ impl TableInner {
             && node.next == 0
             && !matches!(value, LuaValue::Nil)
             && arr_len + len < TOTAL_GROW_CAP
-            && can_insert_empty()
+            && no_newindex(mt)
+            && is_young_white()
         {
             node.set_short_str_key(*key);
             node.set_value(value.load());
@@ -1677,7 +1715,7 @@ impl TableInner {
             let node = &mut nodes[n];
             if let Some(ks) = node.key_short_str() {
                 if lua_string_content_eq_with_hash(&ks, key, kh) {
-                    if node.val_is_nil() {
+                    if node.val_is_nil() && !no_newindex(mt) {
                         return false;
                     }
                     node.set_value(value.load());
@@ -1727,7 +1765,7 @@ impl TableInner {
     fn try_update_nonnil_int(&mut self, key: i64, value: &LuaValue) -> bool {
         let idx = (key as u64).wrapping_sub(1) as usize;
         if let Some(slot) = self.array.get_mut(idx) {
-            if matches!(slot, LuaValue::Nil) {
+            if self.metatable.is_some() && matches!(slot, LuaValue::Nil) {
                 return false;
             }
             *slot = value.load();
@@ -2568,8 +2606,7 @@ impl LuaTable {
         if (inner.weak_mode & MT_CACHE_MASK) != 0 {
             inner.weak_mode &= !MT_CACHE_MASK;
         }
-        let no_mt = inner.metatable.is_none();
-        inner.try_set_short_str_fast(k, v, || no_mt && is_young_white())
+        inner.try_set_short_str_fast(k, v, (self as *const LuaTable) as usize, is_young_white)
     }
 
     /// Overwrite an existing non-nil short-string slot in one borrow so
@@ -2920,6 +2957,17 @@ impl LuaTable {
     pub fn set_index_self(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.weak_mode |= INDEX_IS_SELF;
+    }
+
+    #[inline(always)]
+    pub fn has_no_newindex(&self) -> bool {
+        (self.inner.borrow().weak_mode & NO_NEWINDEX) != 0
+    }
+
+    #[inline(always)]
+    pub fn set_no_newindex(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.weak_mode |= NO_NEWINDEX;
     }
 
     #[inline(always)]

@@ -1108,6 +1108,9 @@ pub(crate) fn finish_set(
             let mt = state.table_metatable(&t);
             tm = state.fast_tm_table(mt.as_ref(), TagMethod::NewIndex);
             if matches!(tm, LuaValue::Nil) {
+                if let Some(mt_tbl) = mt.as_ref() {
+                    mt_tbl.set_no_newindex();
+                }
                 state.table_raw_set(&t, key, val.clone())?;
                 state.gc_value_barrier_back(&t, &val);
                 return Ok(());
@@ -2016,6 +2019,7 @@ pub(crate) fn vm_flags_for_version(version: lua_types::LuaVersion) -> u8 {
     vm_flags
 }
 
+#[cold]
 #[inline(never)]
 fn tforcall_slow(
     state: &mut LuaState,
@@ -3073,8 +3077,10 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let c = i.arg_c();
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Int(n)) =
-                            (*reg_ref(base_ptr, b), *reg_ref(base_ptr, c))
+                            (reg_ref(base_ptr, b), reg_ref(base_ptr, c))
                         {
+                            let tbl = *tbl;
+                            let n = *n;
                             tbl.try_get_int_into(n, reg_mut(base_ptr, a))
                         } else {
                             get_table_non_int(
@@ -3104,7 +3110,8 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c() as i64;
-                        let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, b) {
+                        let hit = if let LuaValue::Table(tbl) = reg_ref(base_ptr, b) {
+                            let tbl = *tbl;
                             tbl.try_get_int_into(c, reg_mut(base_ptr, a))
                         } else {
                             false
@@ -3121,8 +3128,10 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let key = k_read(k_ptr, i.arg_c() as usize);
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
-                            (*reg_ref(base_ptr, b), *key)
+                            (reg_ref(base_ptr, b), key)
                         {
+                            let tbl = *tbl;
+                            let ks = *ks;
                             if tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a)) {
                                 true
                             } else if ks.is_short() {
@@ -3279,8 +3288,10 @@ fn execute_inner<const HOOKED: bool>(
                             reg_ref(base_ptr, i.arg_c())
                         };
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
-                            (*reg_ref(base_ptr, a), *key)
+                            (reg_ref(base_ptr, a), key)
                         {
+                            let tbl = *tbl;
+                            let s = *s;
                             if tbl.try_set_short_str_fast(&s, rc_ref, || {
                                 tbl.0.color() != lua_gc::Color::Black && !tbl.0.age().is_old()
                             }) {
@@ -3338,14 +3349,17 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::SELF_ => {
                         let a = i.arg_a();
                         let b = i.arg_b();
-                        let rb_v = reg_ref(base_ptr, b).load();
-                        let key = if i.test_k() {
-                            k_read(k_ptr, i.arg_c() as usize).load()
+                        let key_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
                         } else {
-                            reg_ref(base_ptr, i.arg_c()).load()
+                            reg_ref(base_ptr, i.arg_c())
                         };
-                        *reg_mut(base_ptr, a + 1) = rb_v;
-                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) = (rb_v, key) {
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
+                            (reg_ref(base_ptr, b), key_ref)
+                        {
+                            let tbl = *tbl;
+                            let ks = *ks;
+                            *reg_mut(base_ptr, a + 1) = LuaValue::Table(tbl);
                             if tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a)) {
                                 true
                             } else if let (Some(mt), Some(idx_name)) =
@@ -3360,9 +3374,13 @@ fn execute_inner<const HOOKED: bool>(
                                 false
                             }
                         } else {
+                            let rb_v = reg_ref(base_ptr, b).load();
+                            *reg_mut(base_ptr, a + 1) = rb_v;
                             false
                         };
                         if !hit {
+                            let rb_v = reg_ref(base_ptr, a + 1).load();
+                            let key = key_ref.load();
                             let pc_idx = pc_to_idx(pc, code_base!());
                             self_miss(state, ci, pc_idx, base + b, rb_v, key, base + a)?;
                             reload_base!();
@@ -3390,18 +3408,28 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
-                            let res = intop_add(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 + f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(kv))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
+                        match (rb, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_add(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 + *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 + *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 + *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::SUBK => {
@@ -3409,18 +3437,28 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
-                            let res = intop_sub(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 - f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(kv))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
+                        match (rb, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_sub(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 - *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 - *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 - *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::MULK => {
@@ -3428,22 +3466,32 @@ fn execute_inner<const HOOKED: bool>(
                         let b = i.arg_b();
                         let rb = reg_ref(base_ptr, b);
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *kv) {
-                            let res = intop_mul(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *kv) {
-                            if !HOOKED {
-                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
-                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                        match (rb, kv) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_mul(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(kv))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 * *f2;
+                                if !HOOKED {
+                                    let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                    quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                                }
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 * *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 * *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::MODK => {
@@ -3477,12 +3525,8 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let kv = k_read(k_ptr, i.arg_c() as usize);
-                        if let (Some(n1), Some(n2)) =
-                            (number_value_ref(reg_ref(base_ptr, b)), number_value_ref(kv))
-                        {
+                        if exec_pow_vals(reg_ref(base_ptr, b), kv, reg_mut(base_ptr, a)) {
                             pc = pc.wrapping_add(1);
-                            let r = if n2 == 2.0 { n1 * n1 } else { n1.powf(n2) };
-                            *reg_mut(base_ptr, a) = LuaValue::Float(r);
                         }
                     }
                     raw_op::DIVK => {
@@ -3616,22 +3660,32 @@ fn execute_inner<const HOOKED: bool>(
                         let c = i.arg_c();
                         let rb = reg_ref(base_ptr, b);
                         let rc = reg_ref(base_ptr, c);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
-                            let res = intop_add(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
-                            if !HOOKED {
-                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
-                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                        match (rb, rc) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_add(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 + f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(rc))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 + n2);
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 + *f2;
+                                if !HOOKED {
+                                    let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                    quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                                }
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 + *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 + *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::SUB => {
@@ -3640,22 +3694,32 @@ fn execute_inner<const HOOKED: bool>(
                         let c = i.arg_c();
                         let rb = reg_ref(base_ptr, b);
                         let rc = reg_ref(base_ptr, c);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
-                            let res = intop_sub(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
-                            if !HOOKED {
-                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
-                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                        match (rb, rc) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_sub(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 - f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(rc))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 - n2);
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 - *f2;
+                                if !HOOKED {
+                                    let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                    quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                                }
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 - *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 - *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::MUL => {
@@ -3664,22 +3728,32 @@ fn execute_inner<const HOOKED: bool>(
                         let c = i.arg_c();
                         let rb = reg_ref(base_ptr, b);
                         let rc = reg_ref(base_ptr, c);
-                        if let (LuaValue::Int(i1), LuaValue::Int(i2)) = (*rb, *rc) {
-                            let res = intop_mul(i1, i2);
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Int(res);
-                        } else if let (LuaValue::Float(f1), LuaValue::Float(f2)) = (*rb, *rc) {
-                            if !HOOKED {
-                                let pc_idx = pc_to_idx(pc, code_base!()) - 1;
-                                quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                        match (rb, rc) {
+                            (LuaValue::Int(i1), LuaValue::Int(i2)) => {
+                                let res = intop_mul(*i1, *i2);
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(f1 * f2);
-                        } else if let (Some(n1), Some(n2)) =
-                            (number_value_ref(rb), number_value_ref(rc))
-                        {
-                            pc = pc.wrapping_add(1);
-                            *reg_mut(base_ptr, a) = LuaValue::Float(n1 * n2);
+                            (LuaValue::Float(f1), LuaValue::Float(f2)) => {
+                                let res = *f1 * *f2;
+                                if !HOOKED {
+                                    let pc_idx = pc_to_idx(pc, code_base!()) - 1;
+                                    quicken_float_arith(&cl.proto, pc_idx, mode_bit);
+                                }
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Int(i1), LuaValue::Float(f2)) => {
+                                let res = *i1 as f64 * *f2;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            (LuaValue::Float(f1), LuaValue::Int(i2)) => {
+                                let res = *f1 * *i2 as f64;
+                                pc = pc.wrapping_add(1);
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
+                            }
+                            _ => {}
                         }
                     }
                     raw_op::MOD => {
@@ -3713,13 +3787,12 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let c = i.arg_c();
-                        if let (Some(n1), Some(n2)) = (
-                            number_value_ref(reg_ref(base_ptr, b)),
-                            number_value_ref(reg_ref(base_ptr, c)),
+                        if exec_pow_vals(
+                            reg_ref(base_ptr, b),
+                            reg_ref(base_ptr, c),
+                            reg_mut(base_ptr, a),
                         ) {
                             pc = pc.wrapping_add(1);
-                            let r = if n2 == 2.0 { n1 * n1 } else { n1.powf(n2) };
-                            *reg_mut(base_ptr, a) = LuaValue::Float(r);
                         }
                     }
                     raw_op::DIV => {
@@ -3890,61 +3963,34 @@ fn execute_inner<const HOOKED: bool>(
                     raw_op::UNM => {
                         let a = i.arg_a();
                         let b = i.arg_b();
-                        match *reg_ref(base_ptr, b) {
+                        match reg_ref(base_ptr, b) {
                             LuaValue::Int(ib) => {
-                                *reg_mut(base_ptr, a) = LuaValue::Int(intop_sub(0, ib));
+                                let res = intop_sub(0, *ib);
+                                *reg_mut(base_ptr, a) = LuaValue::Int(res);
                             }
                             LuaValue::Float(nb) => {
-                                *reg_mut(base_ptr, a) = LuaValue::Float(-nb);
+                                let res = -*nb;
+                                *reg_mut(base_ptr, a) = LuaValue::Float(res);
                             }
-                            rb_v => {
-                                let ra = base + a;
-                                let rb_idx = base + b;
+                            _ => {
                                 let pc_idx = pc_to_idx(pc, code_base!());
-                                state.set_ci_savedpc(ci, pc_idx as u32);
-                                state.set_top(state.ci_top(ci));
-                                state.try_bin_tm(
-                                    &rb_v,
-                                    Some(rb_idx),
-                                    &rb_v,
-                                    Some(rb_idx),
-                                    ra,
+                                exec_unary_tm_slow(
+                                    state,
+                                    ci,
+                                    pc_idx,
+                                    base + a,
+                                    base + b,
                                     TagMethod::Unm,
                                 )?;
-                                if HOOKED && state.hookmask != 0 {
-                                    state.refresh_vm_trap(ci);
-                                }
                                 reload_base!();
                             }
                         }
                     }
                     // ── OP_BNOT ──────────────────────────────────────────────
                     raw_op::BNOT => {
-                        let a = i.arg_a();
-                        let b = i.arg_b();
-                        let rb_v = reg_ref(base_ptr, b);
-                        if let Some(ib) = to_integer_ns(rb_v, F2Imod::Eq) {
-                            *reg_mut(base_ptr, a) = LuaValue::Int(!ib);
-                        } else {
-                            let rb_v = rb_v.load();
-                            let ra = base + a;
-                            let rb_idx = base + b;
-                            let pc_idx = pc_to_idx(pc, code_base!());
-                            state.set_ci_savedpc(ci, pc_idx as u32);
-                            state.set_top(state.ci_top(ci));
-                            state.try_bin_tm(
-                                &rb_v,
-                                Some(rb_idx),
-                                &rb_v,
-                                Some(rb_idx),
-                                ra,
-                                TagMethod::Bnot,
-                            )?;
-                            if HOOKED && state.hookmask != 0 {
-                                state.refresh_vm_trap(ci);
-                            }
-                            reload_base!();
-                        }
+                        let pc_idx = pc_to_idx(pc, code_base!());
+                        exec_bnot(state, ci, base, i, pc_idx)?;
+                        reload_base!();
                     }
                     // ── OP_NOT ───────────────────────────────────────────────
                     raw_op::NOT => {
@@ -3989,11 +4035,8 @@ fn execute_inner<const HOOKED: bool>(
                     }
                     // ── OP_TBC ────────────────────────────────────────────────
                     raw_op::TBC => {
-                        let ra = base + i.arg_a();
                         let pc_idx = pc_to_idx(pc, code_base!());
-                        state.set_ci_savedpc(ci, pc_idx as u32);
-                        state.set_top(state.ci_top(ci));
-                        state.new_tbc_upval(ra)?;
+                        exec_tbc(state, ci, base + i.arg_a(), pc_idx)?;
                         reload_base!();
                     }
                     // ── OP_JMP ────────────────────────────────────────────────
@@ -4717,30 +4760,14 @@ fn execute_inner<const HOOKED: bool>(
                     }
                     // ── OP_VARARG ──────────────────────────────────────────────
                     raw_op::VARARG => {
-                        let ra = base + i.arg_a();
-                        let n = i.arg_c() as i32 - 1;
                         let pc_idx = pc_to_idx(pc, code_base!());
-                        state.set_ci_savedpc(ci, pc_idx as u32);
-                        state.set_top(state.ci_top(ci));
-                        state.get_varargs(ci, ra, n)?;
-                        if HOOKED && state.hookmask != 0 {
-                            state.refresh_vm_trap(ci);
-                        }
+                        exec_vararg(state, ci, base + i.arg_a(), i.arg_c() as i32 - 1, pc_idx)?;
                         reload_base!();
                     }
                     // ── OP_VARARGPREP ──────────────────────────────────────────
                     raw_op::VARARGPREP => {
-                        let nparams = i.arg_a();
                         let pc_idx = pc_to_idx(pc, code_base!());
-                        state.set_ci_savedpc(ci, pc_idx as u32);
-                        state.adjust_varargs(ci, nparams, &cl)?;
-                        if HOOKED && state.hookmask != 0 {
-                            state.refresh_vm_trap(ci);
-                            if state.vm_trap {
-                                state.hook_call(ci)?;
-                                state.set_oldpc(1);
-                            }
-                        }
+                        exec_varargprep(state, ci, i.arg_a(), &cl, pc_idx)?;
                         reload_base!();
                     }
                     // ── OP_GETVARG (Lua 5.5 virtual named-vararg read) ────────
@@ -4796,8 +4823,10 @@ fn execute_inner<const HOOKED: bool>(
                             reg_ref(base_ptr, i.arg_c())
                         };
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Str(s)) =
-                            (*reg_ref(base_ptr, a), *key)
+                            (reg_ref(base_ptr, a), key)
                         {
+                            let tbl = *tbl;
+                            let s = *s;
                             if tbl.try_set_short_str_fast(&s, rc_ref, || {
                                 tbl.0.color() != lua_gc::Color::Black && !tbl.0.age().is_old()
                             }) {
@@ -4832,7 +4861,8 @@ fn execute_inner<const HOOKED: bool>(
                         } else {
                             reg_ref(base_ptr, i.arg_c())
                         };
-                        let hit = if let LuaValue::Table(tbl) = *reg_ref(base_ptr, a) {
+                        let hit = if let LuaValue::Table(tbl) = reg_ref(base_ptr, a) {
+                            let tbl = *tbl;
                             if tbl.try_update_nonnil_int(c, rc_ref) {
                                 if rc_ref.is_collectable() {
                                     let rc_v = rc_ref.load();
@@ -4857,40 +4887,131 @@ fn execute_inner<const HOOKED: bool>(
                             break 'forloop_handoff i2;
                         }
                     }
+                    crate::verify::QOP_SETTABLE_FORLOOP if !HOOKED => {
+                        let a = i.arg_a();
+                        let b = i.arg_b();
+                        let rc_ref = if i.test_k() {
+                            k_read(k_ptr, i.arg_c() as usize)
+                        } else {
+                            reg_ref(base_ptr, i.arg_c())
+                        };
+                        let hit = if let LuaValue::Table(tbl) = reg_ref(base_ptr, a) {
+                            let tbl = *tbl;
+                            let updated = match reg_ref(base_ptr, b) {
+                                LuaValue::Int(n) => tbl.try_update_nonnil_int(*n, rc_ref),
+                                LuaValue::Str(s) => tbl.try_update_nonnil_short_str(s, rc_ref),
+                                _ => false,
+                            };
+                            if updated {
+                                if rc_ref.is_collectable() {
+                                    let rc_v = rc_ref.load();
+                                    state.gc_table_barrier_back(&tbl, &rc_v);
+                                    refresh_base_ptr!();
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if hit {
+                            let i2 = pc_read(pc);
+                            pc = pc.wrapping_add(1);
+                            break 'forloop_handoff i2;
+                        }
+                        let ra_v = reg_ref(base_ptr, a).load();
+                        let rb_v = reg_ref(base_ptr, b).load();
+                        let rc_v = rc_ref.load();
+                        let pc_idx = pc_to_idx(pc, code_base!());
+                        finish_set_slow(state, ci, pc_idx, ra_v, rb_v, rc_v, base + a)?;
+                        reload_base!();
+                    }
+                    crate::verify::QOP_GETFIELD_TABLE if !HOOKED => {
+                        let a = i.arg_a();
+                        let b = i.arg_b();
+                        let key = k_read(k_ptr, i.arg_c() as usize);
+                        let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
+                            (reg_ref(base_ptr, b), key)
+                        {
+                            let tbl = *tbl;
+                            let ks = *ks;
+                            tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a))
+                        } else {
+                            false
+                        };
+                        if hit {
+                            let i2 = pc_read(pc);
+                            if !i.test_k() {
+                                if let (LuaValue::Table(tbl2), LuaValue::Int(n)) =
+                                    (reg_ref(base_ptr, a), reg_ref(base_ptr, i2.arg_c()))
+                                {
+                                    let tbl2 = *tbl2;
+                                    let n = *n;
+                                    if tbl2.try_get_int_into(n, reg_mut(base_ptr, i2.arg_a())) {
+                                        pc = pc.wrapping_add(1);
+                                    }
+                                }
+                            } else {
+                                let rc_ref = if i2.test_k() {
+                                    k_read(k_ptr, i2.arg_c() as usize)
+                                } else {
+                                    reg_ref(base_ptr, i2.arg_c())
+                                };
+                                if let (LuaValue::Table(tbl2), LuaValue::Int(n)) =
+                                    (reg_ref(base_ptr, a), reg_ref(base_ptr, i2.arg_b()))
+                                {
+                                    let tbl2 = *tbl2;
+                                    let n = *n;
+                                    if tbl2.try_update_nonnil_int(n, rc_ref) {
+                                        if rc_ref.is_collectable() {
+                                            let rc_v = rc_ref.load();
+                                            state.gc_table_barrier_back(&tbl2, &rc_v);
+                                            refresh_base_ptr!();
+                                        }
+                                        pc = pc.wrapping_add(1);
+                                    }
+                                }
+                            }
+                        } else {
+                            let pc_idx = pc_to_idx(pc, code_base!());
+                            get_field_miss(state, ci, pc_idx, base + b, key.load(), base + a)?;
+                            reload_base!();
+                        }
+                    }
                     crate::verify::QOP_GETUPVAL_ADDI_CALL if !HOOKED => {
                         let a = i.arg_a();
                         let b = i.arg_b() as usize;
                         let uv = cl.upval(b);
                         let callee_lua = match uv.try_open_payload() {
-                            None => {
-                                let v = uv.already_closed_value().load();
-                                *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::LuaFn(c) =
-                                    v
-                                {
+                            None => match uv.already_closed_value() {
+                                LuaValue::LuaFn(c) => {
+                                    *reg_mut(base_ptr, a) = LuaValue::LuaFn(c);
                                     Some(c)
-                                } else {
+                                }
+                                other => {
+                                    *reg_mut(base_ptr, a) = other;
                                     None
                                 }
-                            }
+                            },
                             Some((thread_id, idx)) if thread_id == state.cached_thread_id => {
-                                let v = state.stack[idx.0 as usize].val.load();
-                                *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::LuaFn(c) =
-                                    v
-                                {
-                                    Some(c)
-                                } else {
-                                    None
+                                match &state.stack[idx.0 as usize].val {
+                                    LuaValue::LuaFn(c) => {
+                                        let c = *c;
+                                        *reg_mut(base_ptr, a) = LuaValue::LuaFn(c);
+                                        Some(c)
+                                    }
+                                    other => {
+                                        *reg_mut(base_ptr, a) = other.load();
+                                        None
+                                    }
                                 }
                             }
                             Some(_) => {
                                 let v = state.upvalue_get(&cl, b);
                                 refresh_base_ptr!();
                                 *reg_mut(base_ptr, a) = v;
-                                if let LuaValue::LuaFn(c) =
-                                    v
-                                {
+                                if let LuaValue::LuaFn(c) = v {
                                     Some(c)
                                 } else {
                                     None
@@ -4901,13 +5022,13 @@ fn execute_inner<const HOOKED: bool>(
                         pc = pc.wrapping_add(1);
                         let b2 = i2.arg_b();
                         let imm = i2.arg_s_c() as i64;
-                        let arg_ok = match *reg_ref(base_ptr, b2) {
+                        let arg_ok = match reg_ref(base_ptr, b2) {
                             LuaValue::Int(iv1) => {
-                                *reg_mut(base_ptr, a + 1) = LuaValue::Int(intop_add(iv1, imm));
+                                *reg_mut(base_ptr, a + 1) = LuaValue::Int(intop_add(*iv1, imm));
                                 true
                             }
                             LuaValue::Float(nb) => {
-                                *reg_mut(base_ptr, a + 1) = LuaValue::Float(nb + imm as f64);
+                                *reg_mut(base_ptr, a + 1) = LuaValue::Float(*nb + imm as f64);
                                 true
                             }
                             _ => false,
@@ -4932,14 +5053,26 @@ fn execute_inner<const HOOKED: bool>(
                         let uv = cl.upval(b);
                         let i2 = pc_read(pc);
                         let imm = i2.arg_s_c() as i64;
-                        if !uv.is_open() {
-                            if let LuaValue::Int(iv1) = uv.already_closed_value() {
-                                let next = LuaValue::Int(intop_add(iv1, imm));
-                                uv.set_already_closed_value(next);
-                                *reg_mut(base_ptr, a) = next;
-                                pc = pc.wrapping_add(3);
-                                continue 'dispatch;
+                        match uv.try_open_payload() {
+                            None => {
+                                if let LuaValue::Int(iv1) = uv.already_closed_value() {
+                                    let next = LuaValue::Int(intop_add(iv1, imm));
+                                    uv.set_already_closed_value(next);
+                                    *reg_mut(base_ptr, a) = next;
+                                    pc = pc.wrapping_add(3);
+                                    continue 'dispatch;
+                                }
                             }
+                            Some((tid, idx)) if tid == state.cached_thread_id => {
+                                if let LuaValue::Int(iv1) = state.stack[idx.0 as usize].val {
+                                    let next = LuaValue::Int(intop_add(iv1, imm));
+                                    state.stack[idx.0 as usize].val = next;
+                                    *reg_mut(base_ptr, a) = next;
+                                    pc = pc.wrapping_add(3);
+                                    continue 'dispatch;
+                                }
+                            }
+                            _ => {}
                         }
                         let v = state.upvalue_get(&cl, b);
                         refresh_base_ptr!();
@@ -4980,8 +5113,10 @@ fn execute_inner<const HOOKED: bool>(
                         let nres = frame.nresults as i32;
                         let is_fresh = (frame.callstatus & crate::state::CIST_FRESH) != 0;
                         if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
-                            (*reg_ref(base_ptr, b), *key)
+                            (reg_ref(base_ptr, b), key)
                         {
+                            let tbl = *tbl;
+                            let ks = *ks;
                             if !is_fresh && nres == 1 {
                                 let prev = frame.previous.expect(
                                     "GETFIELD_RET1: returning frame has no previous CallInfo",
@@ -5076,8 +5211,10 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b();
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
-                            (*reg_ref(base_ptr, b), *k_read(k_ptr, i.arg_c() as usize))
+                            (reg_ref(base_ptr, b), k_read(k_ptr, i.arg_c() as usize))
                         {
+                            let tbl = *tbl;
+                            let ks = *ks;
                             *reg_mut(base_ptr, a + 1) = LuaValue::Table(tbl);
                             if tbl.try_get_short_str_into(&ks, reg_mut(base_ptr, a)) {
                                 true
@@ -5117,7 +5254,8 @@ fn execute_inner<const HOOKED: bool>(
                             false
                         };
                         if hit {
-                            if let LuaValue::LuaFn(callee_cl) = *reg_ref(base_ptr, a) {
+                            if let LuaValue::LuaFn(callee_cl) = reg_ref(base_ptr, a) {
+                                let callee_cl = *callee_cl;
                                 if raw_op == crate::verify::QOP_SELF_CALL {
                                     let i2 = pc_read(pc);
                                     pc = pc.wrapping_add(1);
@@ -5179,19 +5317,42 @@ fn execute_inner<const HOOKED: bool>(
                         let a = i.arg_a();
                         let b = i.arg_b() as usize;
                         let uv = cl.upval(b);
-                        let v = match uv.try_open_payload() {
-                            None => uv.already_closed_value().load(),
+                        let callee = match uv.try_open_payload() {
+                            None => match uv.already_closed_value() {
+                                LuaValue::LuaFn(c) => {
+                                    *reg_mut(base_ptr, a) = LuaValue::LuaFn(c);
+                                    Some(c)
+                                }
+                                other => {
+                                    *reg_mut(base_ptr, a) = other;
+                                    None
+                                }
+                            },
                             Some((tid, idx)) if tid == state.cached_thread_id => {
-                                state.stack[idx.0 as usize].val.load()
+                                match &state.stack[idx.0 as usize].val {
+                                    LuaValue::LuaFn(c) => {
+                                        let c = *c;
+                                        *reg_mut(base_ptr, a) = LuaValue::LuaFn(c);
+                                        Some(c)
+                                    }
+                                    other => {
+                                        *reg_mut(base_ptr, a) = other.load();
+                                        None
+                                    }
+                                }
                             }
                             Some(_) => {
                                 let v = state.upvalue_get(&cl, b);
                                 refresh_base_ptr!();
-                                v
+                                *reg_mut(base_ptr, a) = v;
+                                if let LuaValue::LuaFn(c) = v {
+                                    Some(c)
+                                } else {
+                                    None
+                                }
                             }
                         };
-                        *reg_mut(base_ptr, a) = v;
-                        if let LuaValue::LuaFn(callee_cl) = v {
+                        if let Some(callee_cl) = callee {
                             let i1 = pc_read(pc);
                             let v1 = reg_ref(base_ptr, i1.arg_b()).load();
                             *reg_mut(base_ptr, a + 1) = v1;
@@ -5214,8 +5375,10 @@ fn execute_inner<const HOOKED: bool>(
                         let key = k_read(k_ptr, i.arg_c() as usize);
                         let imm = pc_read(pc).arg_s_c() as i64;
                         let hit = if let (LuaValue::Table(tbl), LuaValue::Str(ks)) =
-                            (*reg_ref(base_ptr, b), *key)
+                            (reg_ref(base_ptr, b), key)
                         {
+                            let tbl = *tbl;
+                            let ks = *ks;
                             if let Some(next) = tbl.try_add_int_short_str(&ks, imm) {
                                 *reg_mut(base_ptr, a) = LuaValue::Int(next);
                                 pc = pc.wrapping_add(3);
@@ -5774,8 +5937,111 @@ fn arith_op_checked(
     Ok(())
 }
 
-#[allow(dead_code)]
-#[inline]
+#[cold]
+#[inline(never)]
+fn exec_pow_vals(v1: &LuaValue, v2: &LuaValue, dst: &mut LuaValue) -> bool {
+    if let (Some(n1), Some(n2)) = (number_value_ref(v1), number_value_ref(v2)) {
+        let r = if n2 == 2.0 { n1 * n1 } else { n1.powf(n2) };
+        *dst = LuaValue::Float(r);
+        true
+    } else {
+        false
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn exec_unary_tm_slow(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    pc_idx: usize,
+    ra: StackIdx,
+    rb_idx: StackIdx,
+    tm: TagMethod,
+) -> Result<(), LuaError> {
+    let rb_v = state.get_at(rb_idx);
+    state.set_ci_savedpc(ci, pc_idx as u32);
+    state.set_top(state.ci_top(ci));
+    state.try_bin_tm(&rb_v, Some(rb_idx), &rb_v, Some(rb_idx), ra, tm)?;
+    if state.hookmask != 0 {
+        state.refresh_vm_trap(ci);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn exec_bnot(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    base: StackIdx,
+    i: Instruction,
+    pc_idx: usize,
+) -> Result<(), LuaError> {
+    let ra = base + i.arg_a();
+    let rb_idx = base + i.arg_b();
+    let rb_v = state.get_at(rb_idx);
+    if let Some(ib) = to_integer_ns(&rb_v, F2Imod::Eq) {
+        state.set_at(ra, LuaValue::Int(!ib));
+        return Ok(());
+    }
+    exec_unary_tm_slow(state, ci, pc_idx, ra, rb_idx, TagMethod::Bnot)
+}
+
+#[cold]
+#[inline(never)]
+fn exec_tbc(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    ra: StackIdx,
+    pc_idx: usize,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc_idx as u32);
+    state.set_top(state.ci_top(ci));
+    state.new_tbc_upval(ra)
+}
+
+#[cold]
+#[inline(never)]
+fn exec_vararg(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    ra: StackIdx,
+    n: i32,
+    pc_idx: usize,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc_idx as u32);
+    state.set_top(state.ci_top(ci));
+    state.get_varargs(ci, ra, n)?;
+    if state.hookmask != 0 {
+        state.refresh_vm_trap(ci);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn exec_varargprep(
+    state: &mut LuaState,
+    ci: CallInfoIdx,
+    nparams: i32,
+    cl: &GcRef<lua_types::closure::LuaLClosure>,
+    pc_idx: usize,
+) -> Result<(), LuaError> {
+    state.set_ci_savedpc(ci, pc_idx as u32);
+    state.adjust_varargs(ci, nparams, cl)?;
+    if state.hookmask != 0 {
+        state.refresh_vm_trap(ci);
+        if state.vm_trap {
+            state.hook_call(ci)?;
+            state.set_oldpc(1);
+        }
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
 fn bitwise_op_k(
     state: &mut LuaState,
     ra: StackIdx,
@@ -5794,8 +6060,8 @@ fn bitwise_op_k(
     }
 }
 
-#[allow(dead_code)]
-#[inline]
+#[cold]
+#[inline(never)]
 fn bitwise_op_rr(
     state: &mut LuaState,
     ra: StackIdx,
@@ -5811,8 +6077,8 @@ fn bitwise_op_rr(
 }
 
 /// `right = true` negates `y` for right-shift semantics.
-#[allow(dead_code)]
-#[inline]
+#[cold]
+#[inline(never)]
 fn bitwise_shift_rr(
     state: &mut LuaState,
     ra: StackIdx,

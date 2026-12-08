@@ -124,7 +124,9 @@ pub(crate) const QOP_SELF_MOVE_CALL: u32 = 105;
 pub(crate) const QOP_SELF_MOVE2_CALL: u32 = 106;
 pub(crate) const QOP_GETUPVAL_MOVE2_CALL: u32 = 107;
 pub(crate) const QOP_INCR_FIELD: u32 = 108;
-pub(crate) const MAX_EXEC_OP: u32 = 108;
+pub(crate) const QOP_SETTABLE_FORLOOP: u32 = 109;
+pub(crate) const QOP_GETFIELD_TABLE: u32 = 110;
+pub(crate) const MAX_EXEC_OP: u32 = 110;
 
 #[inline(always)]
 pub(crate) fn verified_mode_bit(vm_flags: u8) -> u8 {
@@ -696,6 +698,7 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
                     OP_MOVE => Some(QOP_MOVE_FORLOOP),
                     OP_SETFIELD => Some(QOP_SETFIELD_FORLOOP),
                     OP_SETI => Some(QOP_SETI_FORLOOP),
+                    OP_SETTABLE => Some(QOP_SETTABLE_FORLOOP),
                     _ => None,
                 };
                 if let Some(qop) = fused {
@@ -714,6 +717,18 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
             // GETFIELD ra rb kc ; RETURN1 ra
             if op0 == OP_GETFIELD && op1 == OP_RETURN1 && i1.arg_a() == i0.arg_a() {
                 exec[idx] = with_op(i0, QOP_GETFIELD_RET1);
+                idx += 2;
+                continue;
+            }
+            // GETFIELD ra rb kc ; GETTABLE rd ra rk  (k=0)
+            if op0 == OP_GETFIELD && op1 == OP_GETTABLE && i1.arg_b() == i0.arg_a() {
+                exec[idx] = Instruction::new((i0.raw() & !(0x7F | (1 << 15))) | QOP_GETFIELD_TABLE);
+                idx += 2;
+                continue;
+            }
+            // GETFIELD ra rb kc ; SETTABLE ra rk rv  (k=1)
+            if op0 == OP_GETFIELD && op1 == OP_SETTABLE && i1.arg_a() == i0.arg_a() {
+                exec[idx] = Instruction::new((i0.raw() & !0x7F) | (1 << 15) | QOP_GETFIELD_TABLE);
                 idx += 2;
                 continue;
             }

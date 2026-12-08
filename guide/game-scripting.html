@@ -19,7 +19,7 @@
       <article class="doc">
         <div class="doc-lede">
           <h1>Game <em>scripting</em></h1>
-          <p>Embed omniLua to script your game in Lua. Because it's pure Rust, the scripting comes along when the game ships to the browser — which a C-backed Lua can't do.</p>
+          <p>Embed omniLua to script your game in Lua. Because it's pure Rust, the scripting comes along when the game ships to <code>wasm32-unknown-unknown</code> — with no Emscripten or C toolchain.</p>
         </div>
 
         <section class="doc-sec">
@@ -32,7 +32,7 @@
           <h2>Add omniLua</h2>
           <div class="codeblock">
             <div class="cb-head">Cargo.toml</div>
-            <pre>omnilua = <span class="str">"0.4"</span></pre>
+            <pre>omnilua = <span class="str">"0.7"</span></pre>
           </div>
         </section>
 

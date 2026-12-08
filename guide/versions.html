@@ -34,7 +34,7 @@
             <pre><span class="pr">$</span> OMNILUA_VERSION=5.3 omnilua script.lua
 <span class="cm">// js: loadLuaRs(luaRsWasmUrl, { version: "5.3" })</span></pre>
           </div>
-          <p>The default is 5.4. 5.4 is the most thoroughly tested; it passes the full official PUC-Rio suite. The others run their own upstream suites and are checked against the reference <code>lua</code> binary.</p>
+          <p>The default is 5.4. Both 5.4 (32/32) and 5.5 (33/33) pass their upstream PUC-Rio suites under the portable <code>_soft</code>/<code>_port</code> settings. Older versions also run against their upstream suites and the reference <code>lua</code> binaries (5.3: 26/27, 5.2: 24/26, 5.1: 21/23).</p>
         </section>
 
         <section class="doc-sec">
@@ -42,7 +42,7 @@
           <ul>
             <li><b>Numbers.</b> 5.1 and 5.2 have no integer type — every number is a float. 5.3+ have integers, so <code>3 / 3</code> prints <code>1.0</code> on 5.4 and <code>1</code> on 5.1.</li>
             <li><b><code>math.random</code>.</b> Uses a Rust PRNG, so the sequence won't match reference C.</li>
-            <li><b>Standard library.</b> The version sets the roster: <code>bit32</code> is 5.2 only; <code>utf8</code> and <code>string.pack</code> are 5.3+; <code>goto</code> is 5.2+.</li>
+            <li><b>Standard library.</b> The version sets the roster: <code>bit32</code> is in 5.2 and 5.3; <code>utf8</code> and <code>string.pack</code> are 5.3+; <code>goto</code> is 5.2+.</li>
           </ul>
           <div class="note">
             <span class="nl">See it</span>

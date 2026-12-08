@@ -4,15 +4,15 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Reaching C Lua 5.4.7 parity in pure Rust — omniLua</title>
-  <meta name="description" content="How omniLua reached 0.995× reference C Lua 5.4.7 geomean across 27 unmodified third-party benchmarks in a pure-Rust interpreter with no JIT and no PGO.">
+  <meta name="description" content="How omniLua matched reference C Lua 5.4.7 at 0.995× across 27 unmodified third-party benchmarks in portable pure Rust: LLVM jump-table cliffs, store-to-load forwarding, self-quickening, and slab allocation.">
   <meta property="og:title" content="Reaching C Lua 5.4.7 parity in pure Rust — omniLua">
-  <meta property="og:description" content="0.995× reference C Lua 5.4.7 geomean across 27 unmodified third-party benchmarks (0.985× Are We Fast Yet, 1.006× CLBG) in portable pure Rust, with charts and engineering notes.">
+  <meta property="og:description" content="0.995× C Lua 5.4.7 geomean across 27 unmodified third-party benchmarks in pure portable Rust with zero JIT. Charts, LLVM codegen quirks, and where C Lua still wins.">
   <meta property="og:type" content="article">
   <meta property="og:url" content="https://ianm199.github.io/omnilua/blog/reaching-c-lua-parity.html">
   <meta property="og:image" content="https://ianm199.github.io/omnilua/assets/og.png">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Reaching C Lua 5.4.7 parity in pure Rust — omniLua">
-  <meta name="twitter:description" content="0.995× C Lua 5.4.7 geomean across 27 unmodified third-party benchmarks in portable pure Rust. Charts, VM internals, and where C Lua still wins.">
+  <meta name="twitter:description" content="0.995× C Lua 5.4.7 geomean across 27 unmodified third-party benchmarks in portable pure Rust. Charts, LLVM codegen quirks, and where C Lua still wins.">
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23f4efe4'/%3E%3Ctext x='16' y='23' font-family='Georgia,serif' font-size='19' font-style='italic' font-weight='700' fill='%23221c15' text-anchor='middle'%3Eo%3Ctspan fill='%23b3411f'%3EL%3C/tspan%3E%3C/text%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -45,7 +45,7 @@
         <span>commit <code>88c36326</code></span>
       </div>
       <h1 class="rise d1">Reaching C Lua 5.4.7 parity in <em>pure Rust</em></h1>
-      <p class="sub rise d2">omniLua now runs at <b>0.995×</b> the cycles of reference C Lua 5.4.7 across 27 unmodified third-party benchmarks (<b>0.985×</b> on Are We Fast Yet, <b>1.006×</b> on CLBG) on a stock release build. It is a portable pure-Rust bytecode interpreter with zero JIT and zero PGO, and the same core compiles to <code>wasm32-unknown-unknown</code>.</p>
+      <p class="sub rise d2">PUC-Rio Lua is one of the tightest bytecode interpreters ever written — thirty years of hand-tuned C, tiny structs, and computed <code>goto</code>. omniLua now matches it at <b>0.995×</b> geomean across 27 unmodified third-party benchmarks in portable pure Rust, with zero JIT and zero PGO, from the same codebase that compiles to <code>wasm32-unknown-unknown</code>.</p>
     </header>
 
     <section style="padding-top:0;border-top:0">
@@ -57,104 +57,112 @@
       </div>
     </section>
 
-    <section class="post-sec" id="why-third-party">
-      <h2>Why we measured parity on unmodified third-party suites</h2>
-      <p>Early in omniLua's performance work, our internal regression suite already showed numbers below <code>1.00×</code>. Those internal benchmarks were useful for catching regressions between commits, yet one workload (<code>table_ops_long</code> at <code>0.03×</code>) pulled the 9-workload geomean down to <code>0.62×</code> because a Rust slice shift outruns Lua's element-by-element loop.</p>
-      <p>To check real interpreter speed without home-field bias, we adopted two unmodified upstream Lua benchmark suites and ran every program head-to-head against stock PUC-Rio Lua 5.4.7 compiled with its default Makefile (<code>gcc -O2</code>):</p>
-      <ul>
-        <li><b>Are We Fast Yet (14 benchmarks):</b> <code>Storage</code>, <code>CD</code>, <code>Json</code>, <code>Sieve</code>, <code>DeltaBlue</code>, <code>NBody</code>, <code>Richards</code>, <code>Mandelbrot</code>, <code>Towers</code>, <code>List</code>, <code>Bounce</code>, <code>Queens</code>, <code>Permute</code>, and <code>Havlak</code>.</li>
-        <li><b>CLBG Lua-Benchmarks (13 benchmarks):</b> <code>binary-trees</code>, <code>mandelbrot</code>, <code>n-body</code>, <code>fixpoint-fact</code>, <code>queen</code>, <code>heapsort</code>, <code>fannkuch-redux</code>, <code>k-nucleotide</code>, <code>sieve</code>, <code>fasta</code>, <code>spectral-norm</code>, <code>juliaset</code>, and <code>ack</code>.</li>
-      </ul>
-      <p>Every run used Linux x86-64 (AMD Ryzen 9 9950X), best of three invocations measured with <code>perf stat -e cycles:u,instructions:u</code> on a stock <code>cargo build --release</code>. Tracking retired instructions alongside cycles kept us honest: when an optimization only got lucky with branch alignment, the instruction ratio stayed flat.</p>
-    </section>
-
-    <section class="post-sec" id="wave-convergence">
-      <h2>Closing the final 19% across Waves 7–13</h2>
-      <p>When we first benchmarked the 27 external programs at Wave 7, omniLua sat at <code>1.221×</code> C Lua overall (<code>1.160×</code> on AWFY and <code>1.291×</code> on CLBG). Over six focused waves of measurement-driven VM, table, and GC work (PRs <a href="https://github.com/ianm199/omnilua/pull/366">#366</a> through <a href="https://github.com/ianm199/omnilua/pull/371">#371</a>), the combined geomean stepped down to <code>0.995×</code>.</p>
+    <section class="post-sec" id="benchmarks">
+      <h2>The benchmark picture</h2>
+      <p>Writing your own interpreter benchmarks is an easy way to fool yourself. Our internal regression suite already showed a <code>0.62×</code> wall-time geomean because one workload (<code>table_ops_long</code> at <code>0.03×</code>) happens to hit a Rust slice shift that runs circles around C Lua's element-by-element loop.</p>
+      <p>To measure real interpreter speed without home-field bias, we ran 27 unmodified third-party Lua programs — 14 from <a href="https://github.com/smarr/are-we-fast-yet">Are We Fast Yet</a> and 13 from <a href="https://github.com/gligneul/Lua-Benchmarks">CLBG Lua-Benchmarks</a> — head-to-head against stock PUC-Rio Lua 5.4.7 built with its default Makefile (<code>gcc -O2</code>). Both binaries ran on Linux x86-64 (AMD Ryzen 9 9950X), stock <code>cargo build --release</code>, best of three runs under <code>perf stat -e cycles:u,instructions:u</code>.</p>
 
       <div class="chart-block">
-        <h3>External suite geomean, Waves 7 through 13</h3>
-        <p class="chsub">Ratio = omniLua cycles ÷ C Lua 5.4.7 cycles (lower is faster). Hover any wave point for the exact ratio and PR summary.</p>
-        <div class="chart-wrap">
-          <svg id="wave-trend" role="img" aria-label="Geomean progression from Wave 7 to Wave 13"></svg>
-        </div>
-        <div class="chart-legend" id="wave-trend-legend"></div>
-      </div>
-
-      <div class="wave-grid">
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 8</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/366">PR #366 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 1.134× · CLBG 1.185×</div>
-          <p>Flat string interner, inline closure upvalues, and fast <code>GETTABLE</code>/<code>TAILCALL</code> paths cut <code>k-nucleotide</code> from <code>1.73×</code> to <code>1.27×</code> and <code>DeltaBlue</code> from <code>1.71×</code> to <code>1.43×</code>.</p>
-        </div>
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 9</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/367">PR #367 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 1.102× · CLBG 1.117×</div>
-          <p>Inline short strings, an 80-byte table header layout, and tighter <code>FORPREP</code>/stdlib I/O paths dropped <code>ack</code> from <code>1.61×</code> to <code>1.34×</code> and <code>fasta</code> from <code>1.24×</code> to <code>1.06×</code>.</p>
-        </div>
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 10</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/368">PR #368 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 1.092× · CLBG 1.091×</div>
-          <p>Flattened <code>#[repr(u64)] LuaValue</code> enum and fast <code>io.write</code> number formatting cut <code>juliaset</code> from <code>1.37×</code> to <code>1.13×</code> and <code>Sieve</code> from <code>1.17×</code> to <code>1.10×</code>.</p>
-        </div>
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 11</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/369">PR #369 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 1.031× · CLBG 1.051×</div>
-          <p>64-byte-aligned GC bump slabs, split fast tailcalls, cached <code>io.write</code>/<code>setmetatable</code>, and fused <code>SELF</code>/<code>INCR_FIELD</code> ops dropped <code>Havlak</code> by 20% and <code>queen</code> by 18%.</p>
-        </div>
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 12</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/370">PR #370 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 1.026× · CLBG 1.028×</div>
-          <p>Runtime float-first self-quickening via <code>Box&lt;[Cell&lt;Instruction&gt;]&gt;</code>, zero-alloc <code>TableInner::resize</code>, <code>RETURN1</code> multret fast path, and direct-stack <code>math.*</code>/<code>assert</code> cut <code>heapsort</code> by 13%.</p>
-        </div>
-        <div class="wave-card">
-          <div class="wc-head">
-            <span class="wc-title">Wave 13</span>
-            <a class="wc-pr" href="https://github.com/ianm199/omnilua/pull/371">PR #371 ↗</a>
-          </div>
-          <div class="wc-stat">AWFY 0.985× · CLBG 1.006×</div>
-          <p>Outlined cold opcodes (<code>vm::execute</code> 43.3→39.6 KB, <code>pc</code> in <code>%r9</code>), by-ref hot matches, non-reading array stores, <code>NO_NEWINDEX</code> cache, pooled array growth, and <code>QOP_SETTABLE_FORLOOP</code> + <code>QOP_GETFIELD_TABLE</code>.</p>
-        </div>
-      </div>
-    </section>
-
-    <section class="post-sec" id="all-27">
-      <h2>All 27 third-party benchmarks</h2>
-      <p>Across the combined 27 workloads, 15 run at or faster than C Lua 5.4.7 and the median sits at <code>1.000×</code>. Switch between the Wave 7 baseline comparison and the Wave 13 cycles-vs-instructions view below.</p>
-
-      <div class="chart-block">
+        <h3>All 27 third-party benchmarks vs C Lua 5.4.7</h3>
+        <p class="chsub">Ratio = omniLua ÷ reference C Lua 5.4.7. Lower is faster; <code>1.00×</code> is parity. Toggle retired instructions to see where CPU execution diverges from instruction count.</p>
         <div class="chart-controls" style="margin-top:0">
           <span class="grp"><span class="glabel">suite</span><span class="pillset" id="ext-suite"></span></span>
-          <span class="grp"><span class="glabel">view</span><span class="pillset" id="ext-mode"></span></span>
-          <span class="stamp" id="ext-summary">geomean 0.995× C · 0.992× ins</span>
+          <span class="grp"><span class="glabel">metric</span><span class="pillset" id="ext-mode"></span></span>
+          <span class="stamp" id="ext-summary">geomean 0.995× C · 15/27 ≤ 1.00×</span>
         </div>
         <div id="ext-bars"></div>
         <div class="bars-legend" id="ext-legend"></div>
       </div>
     </section>
 
-    <section class="post-sec" id="long-arc">
-      <h2>The longer arc: 91 tracked commits since May</h2>
-      <p>Waves 8–13 closed the final 19%, after seven earlier months of getting the core runtime from a naive Rust interpreter into striking distance. On our tracked internal suite, <code>fibonacci</code> dropped from <code>5.22×</code> on May 22 to <code>1.07×</code>, <code>binarytrees</code> dropped from <code>3.00×</code> to <code>0.74×</code>, and <code>closure_ops</code> and <code>gc_pressure</code> came down from over <code>100×</code> to under <code>1.00×</code>.</p>
+    <section class="post-sec" id="instructions-vs-cycles">
+      <h2>Instructions vs. cycles: what the CPU actually did</h2>
+      <p>Plotting retired instructions against cycles separates two very different kinds of interpreter performance. Dots near the diagonal have roughly the same instructions-per-cycle (IPC) as C Lua. Dots far off the diagonal reveal hardware effects that bytecode counts alone miss.</p>
+      <p>The standout outlier is <b><code>Havlak</code></b> in the upper-left quadrant. omniLua retires <em>fewer</em> instructions than C Lua on <code>Havlak</code> (<code>0.924×</code>), yet spends 22% more cycles running it (<code>1.219×</code>). <code>Havlak</code> builds huge live pointer graphs of small tables, so larger Rust table and GC metadata hurts cache density and stalls the CPU waiting on memory. Meanwhile, <b><code>Storage</code></b> (<code>0.65×</code>) and <b><code>binary-trees</code></b> (<code>0.90×</code>) sit cleanly in the lower-left quadrant because short-lived bump-slab allocation beats C Lua's <code>malloc</code> path in both instructions and cycles.</p>
+
+      <div class="chart-block">
+        <h3>Retired instructions vs. cycles across all 27 workloads</h3>
+        <p class="chsub">Each dot is one unmodified benchmark relative to C Lua 5.4.7. Hover any point for exact cycles, instructions, and relative IPC.</p>
+        <div class="chart-wrap">
+          <svg id="scatter-svg" role="img" aria-label="Scatter plot of retired instructions ratio versus cycle ratio for 27 benchmarks"></svg>
+        </div>
+        <div class="bars-legend">
+          <span><i style="background:var(--good)"></i> faster or tied in cycles (≤ 1.00×)</span>
+          <span><i style="background:#2f6a72"></i> within 15% of C (1.01×–1.15×)</span>
+          <span><i style="background:var(--accent)"></i> slower than C (&gt; 1.15×)</span>
+          <span>┄ same IPC as C (y = x)</span>
+        </div>
+      </div>
+    </section>
+
+    <section class="post-sec" id="under-the-hood">
+      <h2>Five things that actually closed the gap</h2>
+      <p>Most of what separates a 2× Rust interpreter from a 1× Rust interpreter comes down to fighting LLVM's register allocator, keeping the x86-64 load/store queue happy, and trading away per-dispatch work that C Lua pays on every opcode.</p>
+
+      <h3>1. Verify bytecode once, then watch LLVM's 110-opcode jump-table cliff</h3>
+      <p>C Lua trusts its own bytecode compiler and indexes registers and constants through raw pointers. Bounds-checking every register read inside a Rust dispatch loop is fatal, so omniLua runs a one-time static verifier before a function ever executes. The verifier proves that every register index stays inside the frame window, every constant index is in bounds, every jump stays inside the slice, and every opcode is <code>&lt;= MAX_EXEC_OP</code>.</p>
+      <p>Rust has no computed <code>goto</code>, so the entire VM runs inside one big <code>match</code> loop in <code>vm::execute</code>. Watching the compiled assembly exposed two sharp LLVM codegen cliffs:</p>
+      <ul>
+        <li><b>Spilling the program counter:</b> Once <code>vm::execute</code> grew past ~42 KB of x86-64 code, LLVM started spilling <code>pc</code> to the stack on every single dispatch. Outlining cold opcodes (<code>BNOT</code>, <code>TBC</code>, <code>VARARG</code>, <code>VARARGPREP</code>, <code>POW</code>, and metamethod slow paths) shrank <code>vm::execute</code> from 43,346 bytes to 39,560 bytes and put <code>pc</code> back in <code>%r9</code>.</li>
+        <li><b>The 111th opcode:</b> At <code>MAX_EXEC_OP = 110</code>, LLVM lowered the dispatch switch to an unchecked jump table (<code>jmp *%rax</code>). Adding opcode <code>111</code> caused LLVM to re-emit a <code>cmp $0x6f; ja</code> range check on every single instruction, regressing retired instructions by 3–6% across the entire suite.</li>
+      </ul>
+      <p>When we needed fused <code>GETFIELD+GETTABLE</code> and <code>GETFIELD+SETTABLE</code> ops for table-heavy loops like <code>Sieve</code> and <code>Towers</code>, we packed both into opcode <code>110</code> (<code>QOP_GETFIELD_TABLE</code>) using <code>GETFIELD</code>'s unused <code>k</code> bit:</p>
+      <div class="codeblock">
+        <div class="cb-head">crates/lua-vm/src/verify.rs<span class="lang">rust</span></div>
+        <pre><span class="cm">// GETFIELD ra rb kc ; GETTABLE rd ra rk  (k = 0)</span>
+<span class="kw">if</span> op0 == OP_GETFIELD &amp;&amp; op1 == OP_GETTABLE &amp;&amp; i1.arg_b() == i0.arg_a() {
+    exec[idx] = Instruction::new((i0.raw() &amp; !(<span class="num">0x7F</span> | (<span class="num">1</span> &lt;&lt; <span class="num">15</span>))) | QOP_GETFIELD_TABLE);
+    idx += <span class="num">2</span>;
+    <span class="kw">continue</span>;
+}
+<span class="cm">// GETFIELD ra rb kc ; SETTABLE ra rk rv  (k = 1)</span>
+<span class="kw">if</span> op0 == OP_GETFIELD &amp;&amp; op1 == OP_SETTABLE &amp;&amp; i1.arg_a() == i0.arg_a() {
+    exec[idx] = Instruction::new((i0.raw() &amp; !<span class="num">0x7F</span>) | (<span class="num">1</span> &lt;&lt; <span class="num">15</span>) | QOP_GETFIELD_TABLE);
+    idx += <span class="num">2</span>;
+    <span class="kw">continue</span>;
+}</pre>
+      </div>
+      <p>That kept the jump table at 110 entries and preserved the unchecked dispatch.</p>
+
+      <h3>2. Value layout and x86-64 store-to-load forwarding stalls</h3>
+      <p>Every Lua value lives in a 16-byte flattened <code>#[repr(u64)]</code> enum — 8-byte tag plus 8-byte payload, matching C Lua's <code>TValue</code> width:</p>
+      <div class="codeblock">
+        <div class="cb-head">crates/lua-types/src/value.rs<span class="lang">rust</span></div>
+        <pre><span class="cm">// Non-collectable variants occupy 0..=5; collectable variants occupy 6..=11.</span>
+<span class="cm">// GC write barriers test collectability with a single integer comparison.</span>
+#[derive(Debug, Clone, Copy)]
+#[repr(u64)]
+<span class="kw">pub enum</span> LuaValue {
+    Nil = <span class="num">0</span>, Bool(bool) = <span class="num">1</span>, Int(i64) = <span class="num">2</span>, Float(f64) = <span class="num">3</span>,
+    LightUserData(*<span class="kw">mut</span> c_void) = <span class="num">4</span>, LightCFn(LuaCFnPtr) = <span class="num">5</span>,
+    Str(GcRef&lt;LuaString&gt;) = <span class="num">6</span>, Table(GcRef&lt;LuaTable&gt;) = <span class="num">7</span>,
+    LuaFn(GcRef&lt;LuaLClosure&gt;) = <span class="num">8</span>, CFn(GcRef&lt;LuaCClosure&gt;) = <span class="num">9</span>,
+    UserData(GcRef&lt;LuaUserData&gt;) = <span class="num">10</span>, Thread(GcRef&lt;LuaThread&gt;) = <span class="num">11</span>,
+}</pre>
+      </div>
+      <p>Flattening <code>LuaFn</code> and <code>CFn</code> directly onto the enum eliminated nested-enum niche normalization on every match, and <code>#[repr(u64)]</code> ensures tag stores match 8-byte tag loads on x86-64.</p>
+      <p>Even with that layout, idiomatic Rust still bit us inside the VM loop. Writing <code>match (regs[b], regs[c])</code> copies two 16-byte values onto the stack frame before inspecting their tags. On x86-64, storing two 8-byte halves and immediately reading them back at different widths stalls the CPU's store-to-load forwarding queue. Switching hot tuple matches and upvalue-call handlers to borrow by reference (<code>&amp;LuaValue</code>) eliminated those stack copies and cut cycles immediately with zero algorithmic change.</p>
+
+      <h3>3. Runtime self-quickening without a JIT</h3>
+      <p>Lua 5.4 arithmetic opcodes are polymorphic: <code>ADD</code> handles integers, floats, and <code>__add</code> metamethods. Checking integer tags first penalizes tight floating-point loops like <code>n-body</code> and <code>mandelbrot</code>.</p>
+      <p>Because each verified prototype stores its execution buffer in <code>Box&lt;[Cell&lt;Instruction&gt;]&gt;</code>, an arithmetic instruction can rewrite its own opcode the first time it sees floats, flipping to a float-first handler on the fly. Combined with fused loop superinstructions — like <code>QOP_SETTABLE_FORLOOP</code>, which folds a table write directly into the loop back-edge for both integer and short-string keys — this makes up for Rust lacking computed <code>goto</code>, while compiling cleanly to <code>wasm32-unknown-unknown</code>.</p>
+
+      <h3>4. Table writes and the <code>setmetatable(t, t)</code> edge case</h3>
+      <p>Lua programs spend a huge fraction of their time writing into existing table slots. Two optimizations mattered most here: plain-array updates (<code>try_update_nonnil_int</code>) overwrite existing non-nil elements without reading and dispatching on the previous value, and caching a <code>NO_NEWINDEX</code> flag inside the table's metadata skips the <code>__newindex</code> metatable probe on miss.</p>
+      <p>That <code>NO_NEWINDEX</code> cache surfaced a classic Lua corner case under our ASan stress run on PUC-Rio's <code>events.lua</code>: Lua lets a table be its own metatable (<code>setmetatable(t, t)</code>). Reading the metatable's flags while holding a mutable borrow on <code>t</code> panicked until we guarded the probe by pointer identity and evaluated it lazily only on empty slots.</p>
+
+      <h3>5. Bump-slab allocation and the throughput-vs-footprint tradeoff</h3>
+      <p>Short-lived objects — temporary tables, closures, strings — dominate benchmarks like <code>Storage</code> (<code>0.65×</code>) and <code>binary-trees</code> (<code>0.90×</code>). Allocating GC objects out of 64-byte-aligned bump slabs, inlining short strings, pooling small-array growth, and hoisting unlink writes during young-generation sweeps made allocation and collection noticeably faster than C Lua's <code>malloc</code> path.</p>
+      <p>The mirror image of that design shows up in <code>Havlak</code> (<code>1.22×</code>) and peak resident memory (<code>1.69×</code> geomean): pre-allocated slabs and wider per-table headers consume more RAM and hold fewer tables per L2/L3 cache line when a program keeps millions of objects alive simultaneously.</p>
+    </section>
+
+    <section class="post-sec" id="history">
+      <h2>Seven months from 5× to 1×</h2>
+      <p>Reaching parity took months of incremental profiling across 91 benchmarked commits. On our tracked internal suite, <code>fibonacci</code> dropped from <code>5.22×</code> in May to <code>1.07×</code>, <code>binarytrees</code> fell from <code>3.00×</code> to <code>0.74×</code>, and early allocator and closure bottlenecks (<code>closure_ops</code> at <code>143×</code>, <code>gc_pressure</code> at <code>115×</code>) dropped under <code>1.00×</code>.</p>
 
       <div class="chart-block">
         <h3>Per-commit wall-time ratio vs C Lua 5.4.7</h3>
-        <p class="chsub">Loaded live from <code>harness/bench/history/series.json</code>. Click any workload in the legend to toggle it, or raise <code>y-max</code> to inspect early commits.</p>
+        <p class="chsub">Loaded live from <code>harness/bench/history/series.json</code>. Click any workload in the legend to toggle it, or change <code>y-max</code> to zoom in or out.</p>
         <div class="chart-controls">
           <span class="grp"><span class="glabel">y-max</span><span class="pillset" id="hist-ymax"></span></span>
           <span class="grp"><span class="glabel">commits</span><span class="pillset" id="hist-window"></span></span>
@@ -167,64 +175,29 @@
       </div>
     </section>
 
-    <section class="post-sec" id="what-moved-the-needle">
-      <h2>Four engineering changes that moved the needle</h2>
-
-      <h3>1. Keeping <code>pc</code> in a register and respecting the <code>MAX_EXEC_OP = 110</code> cliff</h3>
-      <p>In a bytecode interpreter, codegen inside <code>vm::execute</code> dominates everything else. Once the main match loop grows past LLVM's register-pressure threshold, LLVM starts spilling the program counter <code>pc</code> to the stack on every dispatch. Outlining cold opcodes (<code>BNOT</code>, <code>TBC</code>, <code>VARARG</code>, <code>VARARGPREP</code>, <code>POW</code>, and unary/bitwise slow paths) shrank <code>vm::execute</code> from 43,346 bytes to 39,560 bytes and kept <code>pc</code> in <code>%r9</code> across the hot loop.</p>
-      <p>We hit a second LLVM cliff in the jump table itself. Because our static bytecode verifier guarantees every opcode in a frozen prototype is <code>&lt;= MAX_EXEC_OP</code>, LLVM can lower the dispatch switch to an unchecked jump table at <code>MAX_EXEC_OP = 110</code>. Adding a 111th opcode caused LLVM to re-emit a <code>cmp $0x6f; ja</code> range check on every single instruction, regressing retired instructions by 3–6% globally.</p>
-      <p>When we needed fused <code>GETFIELD+GETTABLE</code> and <code>GETFIELD+SETTABLE</code> ops for table-heavy loops like <code>Sieve</code> and <code>Towers</code>, we packed both into a single opcode (<code>QOP_GETFIELD_TABLE = 110</code>) discriminated by <code>GETFIELD</code>'s unused <code>k</code> bit. That kept <code>MAX_EXEC_OP</code> at 110 with zero dispatch range check.</p>
-
-      <h3>2. Eliminating x86-64 store-to-load forwarding stalls</h3>
-      <p>In Rust, matching a tuple of 16-byte <code>LuaValue</code>s by value copies both values onto the stack frame before inspecting their tags. On x86-64, writing two 8-byte halves and immediately reading them back at different widths triggers store-to-load forwarding stalls inside the CPU load/store queue.</p>
-      <p>Switching the hot tuple matches and upvalue-call quickenings (<code>QOP_GETUPVAL_MOVE2_CALL</code> and <code>QOP_SELF_*_CALL</code>) to match by reference removed those stack spills and cut cycle counts immediately without changing the underlying algorithm.</p>
-
-      <h3>3. Runtime self-quickening and loop superinstructions</h3>
-      <p>Lua arithmetic opcodes handle both integers and floats, and checking integer tags first penalizes floating-point loops like <code>n-body</code> and <code>mandelbrot</code>. Storing each verified prototype's bytecode in <code>Box&lt;[Cell&lt;Instruction&gt;]&gt;</code> lets an instruction rewrite its own opcode on first float execution, switching to a float-first handler with zero JIT codegen and full WebAssembly compatibility.</p>
-      <p>Similarly, fusing table writes directly into the loop back-edge via <code>QOP_SETTABLE_FORLOOP</code> removes an entire dispatch per iteration. Supporting both integer and short-string keys inside that handler proved essential: the first version handled only integer keys, which forced <code>k-nucleotide</code>'s string-keyed frequency updates onto the slow path and regressed its instruction count by 25% until we added <code>try_update_nonnil_short_str</code>.</p>
-
-      <h3>4. Non-reading table stores, <code>NO_NEWINDEX</code> caching, and GC bump slabs</h3>
-      <p>Allocation-heavy benchmarks like <code>Storage</code> (<code>0.65×</code>) and <code>binary-trees</code> (<code>0.90×</code>) beat C Lua primarily because of our 64-byte-aligned GC bump-slab allocator, pooled dynamic array growth in <code>TableInner::set_array_size</code>, and hoisted unlink writes in <code>Heap::sweep_young_range</code>.</p>
-      <p>On table writes, plain-array updates via <code>TableInner::try_update_nonnil_int</code> overwrite existing non-nil slots without first reading and dispatching on the old value. For tables with metatables, caching a <code>NO_NEWINDEX</code> flag inside <code>weak_mode</code> skips the <code>__newindex</code> lookup on miss. One subtle edge case surfaced under our ASan stress harness on Lua's <code>events.lua</code>: a table that is its own metatable (<code>setmetatable(t, t)</code>) panicked on a re-entrant borrow until we guarded the check by pointer identity and evaluated it lazily only on empty slots.</p>
-    </section>
-
-    <section class="post-sec" id="full-table">
-      <h2>Wave-by-wave numbers</h2>
-      <p>Every figure below is the best-of-three <code>perf stat</code> user-space cycle ratio against reference C Lua 5.4.7, plus the Wave 13 retired-instruction ratio (<code>W13 ins/C</code>).</p>
-
-      <div class="chart-block">
-        <div class="chart-controls" style="margin-top:0">
-          <span class="grp"><span class="glabel">suite</span><span class="pillset" id="tbl-suite"></span></span>
-        </div>
-        <div class="table-scroll">
-          <table class="data-tbl" id="wave-table"></table>
-        </div>
-      </div>
-    </section>
-
     <section class="post-sec" id="where-c-wins">
       <h2>Where C Lua still wins</h2>
-      <p>Reaching <code>0.995×</code> geomean means the two interpreters are effectively tied across general workloads, while individual programs still separate cleanly along architectural lines:</p>
+      <p>At <code>0.995×</code> geomean the two interpreters are effectively tied overall, while specific workloads still favor C Lua 5.4.7:</p>
       <ul>
-        <li><b>Large live object graphs (<code>Havlak</code>, <code>1.22×</code>):</b> omniLua actually retires <em>fewer</em> instructions than C Lua on <code>Havlak</code> (<code>0.924×</code>), yet spends 22% more cycles stalled on memory. Larger Rust table/GC metadata increases cache-miss pressure when millions of small tables stay live at once.</li>
-        <li><b>Deep call-frame recursion (<code>ack</code>, <code>1.21×</code>):</b> Ackermann's function spends nearly all its time pushing and popping minimal Lua frames, where C Lua's tighter <code>CallInfo</code> struct still leads.</li>
-        <li><b>Compiler and cold stdlib coverage (<code>all.lua</code>, <code>1.17×</code>):</b> Upstream Lua 5.4.7's own test suite (32/32 tests passing under <code>_soft</code>/<code>_port</code>) exercises parsing, bytecode emission, debug hooks, and error unwinding far more heavily than tight inner loops.</li>
-        <li><b>Peak resident memory (<code>1.69×</code> geomean):</b> Our slab allocator and pre-verified execution buffers trade extra RSS for throughput. Tightening peak memory without giving back allocation speed is an active area for future work.</li>
+        <li><b>Huge live object graphs (<code>Havlak</code>, <code>1.22×</code>):</b> Better cache density from C Lua's smaller table structs beats omniLua's lower instruction count (<code>0.924×</code>).</li>
+        <li><b>Deep call-frame recursion (<code>ack</code>, <code>1.21×</code>):</b> Ackermann's function is almost pure call/return traffic, where C Lua's compact <code>CallInfo</code> push/pop still leads.</li>
+        <li><b>Compiler and cold stdlib paths (<code>all.lua</code>, <code>1.17×</code>):</b> Upstream Lua 5.4.7's own test suite (32/32 tests passing under <code>_soft</code>/<code>_port</code>) spends far more time in parsing, bytecode emission, debug hooks, and error unwinding than in tight loops.</li>
+        <li><b>Peak resident memory (<code>1.69×</code> geomean):</b> Tightening table and slab footprint without giving back allocation speed is our next big target.</li>
       </ul>
     </section>
 
     <section class="post-sec" id="reproduce">
       <h2>Reproducing these numbers</h2>
-      <p>The benchmark harness and per-commit ledger live in the repository. To run the tracked suite locally against your system's reference C Lua 5.4.7:</p>
+      <p>The benchmark harness and full per-commit ledger live in the repository. To run the tracked suite locally against reference C Lua 5.4.7:</p>
       <div class="codeblock">
-        <div class="cb-head">reproduce locally</div>
-        <pre><span class="cm"># build stock release binary (no PGO, no target-cpu=native)</span>
+        <div class="cb-head">reproduce locally<span class="lang">shell</span></div>
+        <pre><span class="cm"># stock release binary (no PGO, no target-cpu=native)</span>
 cargo build --release -p omnilua-cli
 
-<span class="cm"># run interleaved best-of-5 comparison against reference C Lua 5.4.7</span>
+<span class="cm"># interleaved best-of-5 comparison against reference C Lua 5.4.7</span>
 ./harness/bench/compare.sh</pre>
       </div>
-      <p class="methodology">The live per-commit charts and full methodology protocol live on the <a href="../performance.html">Performance</a> page and in <code>docs/MEASUREMENT_PROTOCOL.md</code>. External suites: <a href="https://github.com/smarr/are-we-fast-yet">Are We Fast Yet</a> and <a href="https://github.com/gligneul/Lua-Benchmarks">gligneul/Lua-Benchmarks</a>.</p>
+      <p class="methodology">The live per-commit dashboard and protocol live on the <a href="../performance.html">Performance</a> page and in <code>docs/MEASUREMENT_PROTOCOL.md</code>. External suites: <a href="https://github.com/smarr/are-we-fast-yet">Are We Fast Yet</a> and <a href="https://github.com/gligneul/Lua-Benchmarks">gligneul/Lua-Benchmarks</a>. If you want JIT speed, use LuaJIT via <a href="https://github.com/mlua-rs/mlua">mlua</a>; omniLua's niche is five Lua versions (5.1–5.5), built-in sandboxing, and native <code>wasm32-unknown-unknown</code> support in pure Rust — now without giving up C Lua's interpreter speed.</p>
 
       <div class="hero-cta" style="margin-top:34px">
         <a class="btn" href="../index.html#playground">Try omniLua in the browser ▸</a>
@@ -250,52 +223,36 @@ cargo build --release -p omnilua-cli
   <div class="chart-tip" id="chart-tip"></div>
 
   <script>
-    const WAVES = ["W7", "W8", "W9", "W10", "W11", "W12", "W13"];
-    const WAVE_NOTES = [
-      "Wave 7 baseline before external-suite optimization sprint",
-      "Wave 8 (PR #366): flat string interner, inline upvals, GETTABLE/TAILCALL",
-      "Wave 9 (PR #367): inline short strings, 80B table header, FORPREP/I/O",
-      "Wave 10 (PR #368): flattened #[repr(u64)] LuaValue, fast io.write",
-      "Wave 11 (PR #369): 64B GC bump slabs, split tailcall, SELF/INCR_FIELD",
-      "Wave 12 (PR #370): runtime float-first quickening, zero-alloc resize",
-      "Wave 13 (PR #371): outlined cold ops, pc in %r9, by-ref matches, QOP 109–110",
-    ];
-
-    const AWFY = [
-      { name: "Storage",    suite: "awfy", w: [0.794, 0.785, 0.761, 0.747, 0.693, 0.694, 0.651], ins: 0.652 },
-      { name: "CD",         suite: "awfy", w: [0.987, 0.946, 0.923, 0.962, 0.873, 0.854, 0.849], ins: 0.888 },
-      { name: "Json",       suite: "awfy", w: [1.145, 1.126, 1.059, 1.071, 0.964, 0.966, 0.956], ins: 1.006 },
-      { name: "Sieve",      suite: "awfy", w: [1.217, 1.165, 1.168, 1.098, 1.098, 1.108, 0.957], ins: 0.974 },
-      { name: "DeltaBlue",  suite: "awfy", w: [1.713, 1.427, 1.201, 1.232, 1.078, 1.037, 0.987], ins: 0.975 },
-      { name: "NBody",      suite: "awfy", w: [1.052, 1.031, 1.078, 1.058, 1.087, 1.040, 0.994], ins: 1.062 },
-      { name: "Richards",   suite: "awfy", w: [1.138, 1.083, 1.110, 1.115, 1.043, 1.030, 0.997], ins: 1.061 },
-      { name: "Mandelbrot", suite: "awfy", w: [1.055, 1.000, 0.997, 0.988, 1.002, 0.984, 0.998], ins: 0.891 },
-      { name: "Towers",     suite: "awfy", w: [1.191, 1.182, 1.215, 1.203, 1.120, 1.126, 1.013], ins: 1.058 },
-      { name: "List",       suite: "awfy", w: [1.002, 1.179, 1.068, 1.021, 1.016, 1.083, 1.045], ins: 1.107 },
-      { name: "Bounce",     suite: "awfy", w: [1.102, 1.061, 1.069, 1.075, 1.046, 1.048, 1.067], ins: 1.087 },
-      { name: "Queens",     suite: "awfy", w: [1.194, 1.134, 1.172, 1.108, 1.129, 1.175, 1.087], ins: 1.069 },
-      { name: "Permute",    suite: "awfy", w: [1.374, 1.288, 1.120, 1.174, 1.101, 1.087, 1.102], ins: 1.010 },
-      { name: "Havlak",     suite: "awfy", w: [1.561, 1.728, 1.714, 1.636, 1.314, 1.267, 1.219], ins: 0.924 },
-    ];
-
-    const CLBG = [
-      { name: "binary-trees",   suite: "clbg", w: [1.002, 0.999, 0.999, 0.965, 0.911, 0.912, 0.901], ins: 0.791 },
-      { name: "mandelbrot",     suite: "clbg", w: [1.166, 1.098, 1.091, 1.106, 1.004, 0.959, 0.912], ins: 1.016 },
-      { name: "n-body",         suite: "clbg", w: [1.124, 1.066, 1.102, 1.040, 1.072, 0.990, 0.948], ins: 0.989 },
-      { name: "fixpoint-fact",  suite: "clbg", w: [1.299, 1.007, 0.992, 1.022, 0.982, 0.958, 0.956], ins: 1.004 },
-      { name: "queen",          suite: "clbg", w: [1.387, 1.293, 1.140, 1.156, 0.952, 0.986, 0.960], ins: 0.990 },
-      { name: "heapsort",       suite: "clbg", w: [1.181, 1.084, 1.017, 1.100, 1.152, 1.007, 0.965], ins: 1.061 },
-      { name: "fannkuch-redux", suite: "clbg", w: [1.298, 1.190, 1.116, 1.089, 1.095, 1.039, 1.000], ins: 1.056 },
-      { name: "k-nucleotide",   suite: "clbg", w: [1.727, 1.266, 1.052, 1.012, 0.983, 1.003, 1.010], ins: 0.976 },
-      { name: "sieve",          suite: "clbg", w: [1.253, 1.181, 1.129, 1.070, 1.061, 1.070, 1.028], ins: 1.072 },
-      { name: "fasta",          suite: "clbg", w: [1.235, 1.238, 1.061, 1.045, 1.035, 1.037, 1.054], ins: 1.066 },
-      { name: "spectral-norm",  suite: "clbg", w: [1.280, 1.146, 1.181, 1.152, 1.137, 1.147, 1.064], ins: 1.028 },
-      { name: "juliaset",       suite: "clbg", w: [1.356, 1.361, 1.370, 1.133, 1.131, 1.099, 1.108], ins: 1.038 },
-      { name: "ack",            suite: "clbg", w: [1.644, 1.611, 1.340, 1.336, 1.195, 1.199, 1.213], ins: 1.085 },
-    ];
-
-    const LUA54 = [
-      { name: "all.lua (5.4.7)", suite: "lua54", w: [1.386, 1.373, 1.206, 1.212, 1.178, 1.157, 1.167], ins: 1.417 },
+    const BENCH = [
+      // Are We Fast Yet (14 unmodified Lua benchmarks)
+      { name: "Storage",        suite: "awfy", cyc: 0.651, ins: 0.652 },
+      { name: "CD",             suite: "awfy", cyc: 0.849, ins: 0.888 },
+      { name: "Json",           suite: "awfy", cyc: 0.956, ins: 1.006 },
+      { name: "Sieve",          suite: "awfy", cyc: 0.957, ins: 0.974 },
+      { name: "DeltaBlue",      suite: "awfy", cyc: 0.987, ins: 0.975 },
+      { name: "NBody",          suite: "awfy", cyc: 0.994, ins: 1.062 },
+      { name: "Richards",       suite: "awfy", cyc: 0.997, ins: 1.061 },
+      { name: "Mandelbrot",     suite: "awfy", cyc: 0.998, ins: 0.891 },
+      { name: "Towers",         suite: "awfy", cyc: 1.013, ins: 1.058 },
+      { name: "List",           suite: "awfy", cyc: 1.045, ins: 1.107 },
+      { name: "Bounce",         suite: "awfy", cyc: 1.067, ins: 1.087 },
+      { name: "Queens",         suite: "awfy", cyc: 1.087, ins: 1.069 },
+      { name: "Permute",        suite: "awfy", cyc: 1.102, ins: 1.010 },
+      { name: "Havlak",         suite: "awfy", cyc: 1.219, ins: 0.924 },
+      // CLBG / gligneul/Lua-Benchmarks (13 unmodified Lua benchmarks)
+      { name: "binary-trees",   suite: "clbg", cyc: 0.901, ins: 0.791 },
+      { name: "mandelbrot",     suite: "clbg", cyc: 0.912, ins: 1.016 },
+      { name: "n-body",         suite: "clbg", cyc: 0.948, ins: 0.989 },
+      { name: "fixpoint-fact",  suite: "clbg", cyc: 0.956, ins: 1.004 },
+      { name: "queen",          suite: "clbg", cyc: 0.960, ins: 0.990 },
+      { name: "heapsort",       suite: "clbg", cyc: 0.965, ins: 1.061 },
+      { name: "fannkuch-redux", suite: "clbg", cyc: 1.000, ins: 1.056 },
+      { name: "k-nucleotide",   suite: "clbg", cyc: 1.010, ins: 0.976 },
+      { name: "sieve",          suite: "clbg", cyc: 1.028, ins: 1.072 },
+      { name: "fasta",          suite: "clbg", cyc: 1.054, ins: 1.066 },
+      { name: "spectral-norm",  suite: "clbg", cyc: 1.064, ins: 1.028 },
+      { name: "juliaset",       suite: "clbg", cyc: 1.108, ins: 1.038 },
+      { name: "ack",            suite: "clbg", cyc: 1.213, ins: 1.085 },
     ];
 
     const SVGNS = "http://www.w3.org/2000/svg";
@@ -335,99 +292,15 @@ cargo build --release -p omnilua-cli
       });
     }
 
-    /* ── Chart 1: Wave 7 -> Wave 13 convergence ────────────────────────── */
-    const WAVE_SERIES = [
-      { id: "awfy",  label: "AWFY (14)",     color: "#3c6f4a", vals: WAVES.map((_, i) => geomean(AWFY.map(r => r.w[i]))) },
-      { id: "comb",  label: "Combined (27)", color: "#221c15", vals: WAVES.map((_, i) => geomean(AWFY.concat(CLBG).map(r => r.w[i]))) },
-      { id: "clbg",  label: "CLBG (13)",     color: "#2f6a72", vals: WAVES.map((_, i) => geomean(CLBG.map(r => r.w[i]))) },
-      { id: "all",   label: "all.lua (5.4)", color: "#b3411f", vals: LUA54[0].w },
-    ];
-    const waveMuted = new Set();
-
-    function renderWaveTrend() {
-      const svg = document.getElementById("wave-trend");
-      const W = 1120, H = 310, m = { l: 58, r: 190, t: 24, b: 40 };
-      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-      svg.innerHTML = "";
-      const cW = W - m.l - m.r, cH = H - m.t - m.b;
-      const yMin = 0.92, yMax = 1.44;
-      const X = i => m.l + (cW * i) / (WAVES.length - 1);
-      const Y = v => m.t + cH * (1 - (v - yMin) / (yMax - yMin));
-
-      for (const tick of [0.95, 1.00, 1.10, 1.20, 1.30, 1.40]) {
-        const isRef = tick === 1.00;
-        svg.appendChild(el("line", {
-          x1: m.l, x2: W - m.r, y1: Y(tick), y2: Y(tick),
-          class: isRef ? "parity-line" : "gridline",
-        }));
-        const t = el("text", {
-          x: m.l - 9, y: Y(tick) + 4, "text-anchor": "end",
-          class: isRef ? "parity-text" : "axis-text",
-        });
-        t.textContent = tick.toFixed(2) + "×";
-        svg.appendChild(t);
-      }
-      svg.appendChild(el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: "axis-line" }));
-      const pt = el("text", { x: m.l + 8, y: Y(1.0) + 14, "text-anchor": "start", class: "parity-text" });
-      pt.textContent = "C Lua 5.4.7 parity (1.00×)";
-      svg.appendChild(pt);
-
-      WAVES.forEach((lbl, i) => {
-        const t = el("text", { x: X(i), y: H - 14, "text-anchor": "middle", class: "axis-text" });
-        t.textContent = lbl;
-        svg.appendChild(t);
-      });
-
-      const endOffsets = { awfy: 13, comb: 2, clbg: -10, all: 4 };
-      for (const s of WAVE_SERIES) {
-        if (waveMuted.has(s.id)) continue;
-        const d = s.vals.map((v, i) => `${i ? "L" : "M"} ${X(i).toFixed(1)} ${Y(v).toFixed(1)}`).join(" ");
-        svg.appendChild(el("path", {
-          d, fill: "none", stroke: s.color,
-          "stroke-width": s.id === "comb" ? 2.6 : 2.1,
-          "stroke-dasharray": s.id === "all" ? "6 4" : "",
-        }));
-        s.vals.forEach((v, i) => {
-          svg.appendChild(el("circle", { cx: X(i), cy: Y(v), r: s.id === "comb" ? 4.5 : 3.8, fill: s.color }));
-          const hit = el("circle", { cx: X(i), cy: Y(v), r: 12, fill: "transparent" });
-          const html = `<div class="tv">${v.toFixed(3)}× <span class="tm">${s.label} · ${WAVES[i]}</span></div><div class="tm">${WAVE_NOTES[i]}</div>`;
-          hit.addEventListener("mouseenter", e => showTip(e, html));
-          hit.addEventListener("mousemove", moveTip);
-          hit.addEventListener("mouseleave", hideTip);
-          svg.appendChild(hit);
-        });
-        const lastV = s.vals[s.vals.length - 1];
-        const lbl = el("text", {
-          x: W - m.r + 12, y: (Y(lastV) + (endOffsets[s.id] || 0)).toFixed(1),
-          fill: s.color, "font-family": "var(--mono)", "font-size": "12", "font-weight": "600",
-        });
-        lbl.textContent = `${s.label}: ${lastV.toFixed(3)}×`;
-        svg.appendChild(lbl);
-      }
-
-      const leg = document.getElementById("wave-trend-legend");
-      leg.innerHTML = "";
-      for (const s of WAVE_SERIES) {
-        const sp = document.createElement("span");
-        sp.className = "lg" + (waveMuted.has(s.id) ? " muted" : "");
-        sp.innerHTML = `<span class="sw" style="background:${s.color}"></span>${s.label}`;
-        sp.addEventListener("click", () => {
-          if (waveMuted.has(s.id)) waveMuted.delete(s.id); else waveMuted.add(s.id);
-          renderWaveTrend();
-        });
-        leg.appendChild(sp);
-      }
-    }
-
-    /* ── Chart 2: All 27 external benchmarks ───────────────────────────── */
+    /* ── Chart 1: All 27 external benchmarks ───────────────────────────── */
     const EXT_SUITES = [
       { label: "all 27", value: "all" },
       { label: "AWFY (14)", value: "awfy" },
       { label: "CLBG (13)", value: "clbg" },
     ];
     const EXT_MODES = [
-      { label: "W7 → W13 cycles", value: "waves" },
-      { label: "W13 cycles vs ins", value: "ins" },
+      { label: "cycles", value: "cyc" },
+      { label: "cycles + ins", value: "both" },
     ];
     let extSuiteIdx = 0;
     let extModeIdx = 0;
@@ -435,38 +308,28 @@ cargo build --release -p omnilua-cli
     function renderExternalBars() {
       const suite = EXT_SUITES[extSuiteIdx].value;
       const mode = EXT_MODES[extModeIdx].value;
-      const rows = (suite === "awfy" ? AWFY : suite === "clbg" ? CLBG : AWFY.concat(CLBG))
+      const rows = (suite === "all" ? BENCH : BENCH.filter(r => r.suite === suite))
         .slice()
-        .sort((a, b) => a.w[6] - b.w[6]);
+        .sort((a, b) => a.cyc - b.cyc);
 
-      const gmCyc = geomean(rows.map(r => r.w[6]));
+      const gmCyc = geomean(rows.map(r => r.cyc));
       const gmIns = geomean(rows.map(r => r.ins));
-      const gmW7 = geomean(rows.map(r => r.w[0]));
-      const wins = rows.filter(r => r.w[6] <= 1.001).length;
-      document.getElementById("ext-summary").textContent = mode === "waves"
-        ? `W7 ${gmW7.toFixed(3)}× → W13 ${gmCyc.toFixed(3)}× (${(((gmCyc / gmW7) - 1) * 100).toFixed(1)}%) · ${wins}/${rows.length} ≤ 1.00×`
-        : `W13 ${gmCyc.toFixed(3)}× cycles · ${gmIns.toFixed(3)}× ins · ${wins}/${rows.length} ≤ 1.00×`;
+      const wins = rows.filter(r => r.cyc <= 1.001).length;
+      document.getElementById("ext-summary").textContent =
+        `geomean ${gmCyc.toFixed(3)}× cycles · ${gmIns.toFixed(3)}× ins · ${wins}/${rows.length} ≤ 1.00×`;
 
-      const SCALE = mode === "waves" ? 1.8 : 1.4;
+      const SCALE = 1.4;
       const refPct = ((1.0 / SCALE) * 100).toFixed(2) + "%";
       const pct = v => Math.min(100, (v / SCALE) * 100).toFixed(2) + "%";
 
       const wrap = document.getElementById("ext-bars");
       wrap.innerHTML = "";
       for (const r of rows) {
-        const v13 = r.w[6];
-        const topVal = mode === "waves" ? r.w[0] : r.ins;
-        const cls = v13 <= 1.001 ? "win" : (v13 > 1.15 ? "slow" : "");
+        const cls = r.cyc <= 1.001 ? "win" : (r.cyc > 1.15 ? "slow" : "");
         const tag = suite === "all" ? `<span class="stag">${r.suite}</span>` : "";
-
-        let valHtml = "";
-        if (mode === "waves") {
-          const delta = ((v13 / r.w[0]) - 1) * 100;
-          const pCls = delta <= -10 ? "good" : (delta > 0 ? "warn" : "");
-          valHtml = `${r.w[0].toFixed(2)}× → <b class="${cls}">${v13.toFixed(2)}×</b><span class="dpill ${pCls}">${delta >= 0 ? "+" : ""}${delta.toFixed(0)}%</span>`;
-        } else {
-          valHtml = `ins ${r.ins.toFixed(2)}× · <b class="${cls}">${v13.toFixed(2)}×</b>`;
-        }
+        const valHtml = mode === "both"
+          ? `ins ${r.ins.toFixed(2)}× · <b class="${cls}">${r.cyc.toFixed(2)}×</b>`
+          : `<b class="${cls}">${r.cyc.toFixed(2)}×</b>`;
 
         const row = document.createElement("div");
         row.className = "dual-row";
@@ -474,68 +337,132 @@ cargo build --release -p omnilua-cli
           `<div class="bl">${r.name}${tag}</div>` +
           `<div class="dual-track">` +
             `<div class="par" style="left:${refPct}"></div>` +
-            `<div class="bar-top" style="width:${pct(topVal)};${mode === "ins" ? "background:#2f6a72;opacity:0.75" : ""}"></div>` +
-            `<div class="bar-bot ${cls}" style="width:${pct(v13)}"></div>` +
+            (mode === "both" ? `<div class="bar-top" style="width:${pct(r.ins)}"></div>` : "") +
+            `<div class="bar-bot ${cls} ${mode === "cyc" ? "solo" : ""}" style="width:${pct(r.cyc)}"></div>` +
           `</div>` +
           `<div class="dual-vals">${valHtml}</div>`;
 
+        const ipc = r.ins / r.cyc;
         const tipHtml = `<div class="tv">${r.name} <span class="tm">(${r.suite.toUpperCase()})</span></div>` +
-          `<div class="tm">Wave 7: ${r.w[0].toFixed(3)}× · Wave 13: ${v13.toFixed(3)}× (${(((v13 / r.w[0]) - 1) * 100).toFixed(1)}%)</div>` +
-          `<div class="tm">Wave 13 retired instructions: ${r.ins.toFixed(3)}× C Lua 5.4.7</div>`;
+          `<div class="tm">cycles: ${r.cyc.toFixed(3)}× C · instructions: ${r.ins.toFixed(3)}× C</div>` +
+          `<div class="tm">relative IPC: ${ipc.toFixed(2)}× C</div>`;
         row.addEventListener("mouseenter", e => showTip(e, tipHtml));
         row.addEventListener("mousemove", moveTip);
         row.addEventListener("mouseleave", hideTip);
         wrap.appendChild(row);
       }
 
-      document.getElementById("ext-legend").innerHTML = mode === "waves"
-        ? `<span><i style="background:var(--faint);opacity:0.65"></i> Wave 7 baseline (top bar)</span>` +
-          `<span><i style="background:var(--good)"></i> Wave 13 ≤ 1.00× C</span>` +
-          `<span><i style="background:var(--ink-soft)"></i> Wave 13 1.01×–1.15×</span>` +
-          `<span><i style="background:var(--accent)"></i> Wave 13 &gt; 1.15×</span>` +
-          `<span>│ parity (1.00×)</span>`
-        : `<span><i style="background:#2f6a72;opacity:0.75"></i> W13 retired instructions (top bar)</span>` +
-          `<span><i style="background:var(--good)"></i> W13 cycles ≤ 1.00× C</span>` +
-          `<span><i style="background:var(--ink-soft)"></i> W13 cycles 1.01×–1.15×</span>` +
-          `<span><i style="background:var(--accent)"></i> W13 cycles &gt; 1.15×</span>` +
-          `<span>│ parity (1.00×)</span>`;
+      document.getElementById("ext-legend").innerHTML =
+        (mode === "both" ? `<span><i style="background:#2f6a72;opacity:0.75"></i> retired instructions (top bar)</span>` : "") +
+        `<span><i style="background:var(--good)"></i> cycles ≤ 1.00× C</span>` +
+        `<span><i style="background:var(--ink-soft)"></i> cycles 1.01×–1.15×</span>` +
+        `<span><i style="background:var(--accent)"></i> cycles &gt; 1.15×</span>` +
+        `<span>│ parity (1.00×)</span>`;
 
       renderPills("ext-suite", EXT_SUITES, extSuiteIdx, i => { extSuiteIdx = i; renderExternalBars(); });
       renderPills("ext-mode", EXT_MODES, extModeIdx, i => { extModeIdx = i; renderExternalBars(); });
     }
 
-    /* ── Table: Wave-by-wave data ──────────────────────────────────────── */
-    const TBL_SUITES = [
-      { label: "AWFY (14)", value: "awfy" },
-      { label: "CLBG (13)", value: "clbg" },
-      { label: "all.lua (5.4)", value: "lua54" },
-    ];
-    let tblSuiteIdx = 0;
+    /* ── Chart 2: Retired instructions vs cycles scatter plot ──────────── */
+    const LANDMARKS = {
+      "Storage":      { dx: 9,   dy: -8,  anchor: "start" },
+      "binary-trees": { dx: 9,   dy: 4,   anchor: "start" },
+      "CD":           { dx: 9,   dy: 4,   anchor: "start" },
+      "Mandelbrot":   { dx: -9,  dy: 4,   anchor: "end" },
+      "Havlak":       { dx: 9,   dy: 4,   anchor: "start" },
+      "mandelbrot":   { dx: 9,   dy: 4,   anchor: "start", label: "mandelbrot (CLBG)" },
+      "heapsort":     { dx: 9,   dy: 12,  anchor: "start" },
+      "List":         { dx: 9,   dy: 4,   anchor: "start" },
+      "ack":          { dx: -9,  dy: 4,   anchor: "end" },
+      "juliaset":     { dx: 9,   dy: -4,  anchor: "start" },
+    };
 
-    function renderWaveTable() {
-      const suite = TBL_SUITES[tblSuiteIdx].value;
-      const rows = suite === "awfy" ? AWFY : suite === "clbg" ? CLBG : LUA54;
-      const tbl = document.getElementById("wave-table");
-      let html = `<thead><tr><th>Benchmark</th>${WAVES.map(w => `<th>${w}</th>`).join("")}<th>W7→W13</th><th>W13 ins/C</th></tr></thead><tbody>`;
-      for (const r of rows) {
-        const d = ((r.w[6] / r.w[0]) - 1) * 100;
-        html += `<tr><td>${r.name}</td>` +
-          r.w.map((v, i) => `<td class="${i === 6 && v <= 1.001 ? "win" : (i === 6 && v > 1.15 ? "slow" : "")}">${v.toFixed(3)}×</td>`).join("") +
-          `<td class="${d < 0 ? "win" : "slow"}">${d >= 0 ? "+" : ""}${d.toFixed(1)}%</td>` +
-          `<td class="${r.ins <= 1.001 ? "win" : ""}">${r.ins.toFixed(3)}×</td></tr>`;
+    function renderScatter() {
+      const svg = document.getElementById("scatter-svg");
+      const W = 1120, H = 430, m = { l: 64, r: 34, t: 28, b: 52 };
+      svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+      svg.innerHTML = "";
+
+      const xMin = 0.60, xMax = 1.16;
+      const yMin = 0.56, yMax = 1.28;
+      const cW = W - m.l - m.r, cH = H - m.t - m.b;
+      const X = v => m.l + ((v - xMin) / (xMax - xMin)) * cW;
+      const Y = v => m.t + (1 - (v - yMin) / (yMax - yMin)) * cH;
+
+      for (const tx of [0.65, 0.75, 0.85, 0.95, 1.00, 1.05, 1.15]) {
+        const isRef = tx === 1.00;
+        svg.appendChild(el("line", {
+          x1: X(tx), x2: X(tx), y1: m.t, y2: H - m.b,
+          class: isRef ? "parity-line" : "gridline",
+        }));
+        const t = el("text", { x: X(tx), y: H - m.b + 18, "text-anchor": "middle", class: isRef ? "parity-text" : "axis-text" });
+        t.textContent = tx.toFixed(2) + "×";
+        svg.appendChild(t);
       }
-      if (rows.length > 1) {
-        const gms = WAVES.map((_, i) => geomean(rows.map(r => r.w[i])));
-        const gmIns = geomean(rows.map(r => r.ins));
-        const d = ((gms[6] / gms[0]) - 1) * 100;
-        html += `<tr class="sum-row"><td>geomean (${rows.length})</td>` +
-          gms.map((v, i) => `<td class="${i === 6 && v <= 1.001 ? "win" : ""}">${v.toFixed(3)}×</td>`).join("") +
-          `<td class="win">${d.toFixed(1)}%</td>` +
-          `<td class="${gmIns <= 1.001 ? "win" : ""}">${gmIns.toFixed(3)}×</td></tr>`;
+      for (const ty of [0.65, 0.80, 0.95, 1.00, 1.10, 1.25]) {
+        const isRef = ty === 1.00;
+        svg.appendChild(el("line", {
+          x1: m.l, x2: W - m.r, y1: Y(ty), y2: Y(ty),
+          class: isRef ? "parity-line" : "gridline",
+        }));
+        const t = el("text", { x: m.l - 9, y: Y(ty) + 4, "text-anchor": "end", class: isRef ? "parity-text" : "axis-text" });
+        t.textContent = ty.toFixed(2) + "×";
+        svg.appendChild(t);
       }
-      html += `</tbody>`;
-      tbl.innerHTML = html;
-      renderPills("tbl-suite", TBL_SUITES, tblSuiteIdx, i => { tblSuiteIdx = i; renderWaveTable(); });
+
+      // Diagonal y = x (same IPC as C Lua)
+      svg.appendChild(el("line", { x1: X(0.60), y1: Y(0.60), x2: X(1.16), y2: Y(1.16), class: "diag-line" }));
+      svg.appendChild(el("line", { x1: m.l, x2: W - m.r, y1: H - m.b, y2: H - m.b, class: "axis-line" }));
+      svg.appendChild(el("line", { x1: m.l, x2: m.l, y1: m.t, y2: H - m.b, class: "axis-line" }));
+
+      // Axis titles
+      const xt = el("text", { x: m.l + cW / 2, y: H - 10, "text-anchor": "middle", class: "axis-text" });
+      xt.textContent = "retired instructions ÷ C Lua 5.4.7  (lower = fewer instructions)";
+      svg.appendChild(xt);
+      const yt = el("text", {
+        x: 16, y: m.t + cH / 2, "text-anchor": "middle", class: "axis-text",
+        transform: `rotate(-90 16 ${m.t + cH / 2})`,
+      });
+      yt.textContent = "cycles ÷ C Lua 5.4.7  (lower = faster)";
+      svg.appendChild(yt);
+
+      // Subtle quadrant annotations
+      const quads = [
+        { x: m.l + 12, y: m.t + 18, a: "start", text: "fewer ins · slower cycles (cache / memory stalls)" },
+        { x: W - m.r - 12, y: m.t + 18, a: "end", text: "more ins · slower cycles" },
+        { x: m.l + 12, y: H - m.b - 12, a: "start", text: "fewer ins · faster cycles" },
+        { x: W - m.r - 12, y: H - m.b - 12, a: "end", text: "more ins · faster cycles (higher IPC)" },
+      ];
+      for (const q of quads) {
+        const t = el("text", { x: q.x, y: q.y, "text-anchor": q.a, class: "quad-label" });
+        t.textContent = q.text;
+        svg.appendChild(t);
+      }
+
+      // Points
+      for (const r of BENCH) {
+        const cx = X(r.ins), cy = Y(r.cyc);
+        const fill = r.cyc <= 1.001 ? "#3c6f4a" : (r.cyc > 1.15 ? "#b3411f" : "#2f6a72");
+        const dot = el("circle", { cx, cy, r: 5.5, fill, stroke: "#f4efe4", "stroke-width": 1.5 });
+        svg.appendChild(dot);
+
+        const lm = LANDMARKS[r.name];
+        if (lm) {
+          const lt = el("text", { x: cx + lm.dx, y: cy + lm.dy, "text-anchor": lm.anchor, class: "dot-label" });
+          lt.textContent = lm.label || r.name;
+          svg.appendChild(lt);
+        }
+
+        const hit = el("circle", { cx, cy, r: 12, fill: "transparent", style: "cursor:pointer" });
+        const ipc = r.ins / r.cyc;
+        const html = `<div class="tv">${r.name} <span class="tm">(${r.suite.toUpperCase()})</span></div>` +
+          `<div class="tm">cycles: ${r.cyc.toFixed(3)}× C · ins: ${r.ins.toFixed(3)}× C</div>` +
+          `<div class="tm">relative IPC: ${ipc.toFixed(2)}× C</div>`;
+        hit.addEventListener("mouseenter", e => { dot.setAttribute("r", "7.5"); showTip(e, html); });
+        hit.addEventListener("mousemove", moveTip);
+        hit.addEventListener("mouseleave", () => { dot.setAttribute("r", "5.5"); hideTip(); });
+        svg.appendChild(hit);
+      }
     }
 
     /* ── Chart 3: Live commit history from series.json ─────────────────── */
@@ -551,8 +478,8 @@ cargo build --release -p omnilua-cli
       { label: "50", value: 50 },
       { label: "all", value: Infinity },
     ];
-    let histYi = 1; // 6x default to show May->Dec descent clearly
-    let histWi = 2; // all commits default
+    let histYi = 1;
+    let histWi = 2;
     let HIST_DATA = null;
     const histMuted = new Set();
 
@@ -668,9 +595,8 @@ cargo build --release -p omnilua-cli
 
     async function boot() {
       document.querySelectorAll('a[href^="http"]').forEach(a => { a.target = "_blank"; a.rel = "noopener"; });
-      renderWaveTrend();
       renderExternalBars();
-      renderWaveTable();
+      renderScatter();
       try {
         const resp = await fetch(SERIES_URL, { cache: "no-store" });
         if (!resp.ok) throw new Error("HTTP " + resp.status);

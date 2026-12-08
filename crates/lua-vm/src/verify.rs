@@ -120,7 +120,11 @@ pub(crate) const QOP_MUL_FF: u32 = 101;
 pub(crate) const QOP_MULK_FF: u32 = 102;
 pub(crate) const QOP_MUL_ADD_FF: u32 = 103;
 pub(crate) const QOP_MUL_SUB_FF: u32 = 104;
-pub(crate) const MAX_EXEC_OP: u32 = 104;
+pub(crate) const QOP_SELF_MOVE_CALL: u32 = 105;
+pub(crate) const QOP_SELF_MOVE2_CALL: u32 = 106;
+pub(crate) const QOP_GETUPVAL_MOVE2_CALL: u32 = 107;
+pub(crate) const QOP_INCR_FIELD: u32 = 108;
+pub(crate) const MAX_EXEC_OP: u32 = 108;
 
 #[inline(always)]
 pub(crate) fn verified_mode_bit(vm_flags: u8) -> u8 {
@@ -801,6 +805,60 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
                     idx += 3;
                     continue;
                 }
+                // GETUPVAL ra uv ; MOVE (ra+1) r1 ; MOVE (ra+2) r2 ; CALL ra 3 c
+                if idx + 3 < len
+                    && !is_target[idx + 3]
+                    && op0 == OP_GETUPVAL
+                    && op1 == OP_MOVE
+                    && op2 == OP_MOVE
+                    && (code[idx + 3].raw() & 0x7F) == OP_CALL
+                    && i1.arg_a() == i0.arg_a() + 1
+                    && i2.arg_a() == i0.arg_a() + 2
+                    && code[idx + 3].arg_a() == i0.arg_a()
+                    && code[idx + 3].arg_b() == 3
+                {
+                    exec[idx] = with_op(i0, QOP_GETUPVAL_MOVE2_CALL);
+                    idx += 4;
+                    continue;
+                }
+                // SELF ra rb kc ; MOVE (ra+2) r1 ; MOVE (ra+3) r2 ; CALL ra 4 c
+                if idx + 3 < len
+                    && !is_target[idx + 3]
+                    && op0 == OP_SELF
+                    && i0.test_k()
+                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Str(s) if s.is_short())
+                    && op1 == OP_MOVE
+                    && op2 == OP_MOVE
+                    && (code[idx + 3].raw() & 0x7F) == OP_CALL
+                    && i1.arg_a() == i0.arg_a() + 2
+                    && i2.arg_a() == i0.arg_a() + 3
+                    && code[idx + 3].arg_a() == i0.arg_a()
+                    && code[idx + 3].arg_b() == 4
+                {
+                    exec[idx] = with_op(i0, QOP_SELF_MOVE2_CALL);
+                    idx += 4;
+                    continue;
+                }
+                // GETFIELD ra rb kc ; ADDI ra ra imm ; MMBINI ; SETFIELD rb kc ra
+                if idx + 3 < len
+                    && !is_target[idx + 3]
+                    && op0 == OP_GETFIELD
+                    && i0.arg_a() != i0.arg_b()
+                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Str(s) if s.is_short())
+                    && op1 == OP_ADDI
+                    && i1.arg_a() == i0.arg_a()
+                    && i1.arg_b() == i0.arg_a()
+                    && op2 == OP_MMBINI
+                    && (code[idx + 3].raw() & 0x7F) == OP_SETFIELD
+                    && !code[idx + 3].test_k()
+                    && code[idx + 3].arg_a() == i0.arg_b()
+                    && code[idx + 3].arg_b() == i0.arg_c()
+                    && code[idx + 3].arg_c() == i0.arg_a()
+                {
+                    exec[idx] = with_op(i0, QOP_INCR_FIELD);
+                    idx += 4;
+                    continue;
+                }
                 // SELF ra rb kc ; LOADI (ra+2) sbx ; CALL ra 3 c  (1 int-imm arg: obj:m(1))
                 if op0 == OP_SELF
                     && i0.test_k()
@@ -812,6 +870,20 @@ fn build_exec_code(proto: &GcRef<LuaProto>, mode_bit: u8, legacy_for: bool) {
                     && i2.arg_b() == 3
                 {
                     exec[idx] = with_op(i0, QOP_SELF_LOADI_CALL);
+                    idx += 3;
+                    continue;
+                }
+                // SELF ra rb kc ; MOVE (ra+2) r1 ; CALL ra 3 c  (1 reg arg: obj:m(x))
+                if op0 == OP_SELF
+                    && i0.test_k()
+                    && matches!(proto.k[i0.arg_c() as usize], lua_types::value::LuaValue::Str(s) if s.is_short())
+                    && op1 == OP_MOVE
+                    && op2 == OP_CALL
+                    && i1.arg_a() == i0.arg_a() + 2
+                    && i2.arg_a() == i0.arg_a()
+                    && i2.arg_b() == 3
+                {
+                    exec[idx] = with_op(i0, QOP_SELF_MOVE_CALL);
                     idx += 3;
                     continue;
                 }

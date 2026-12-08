@@ -86,6 +86,10 @@ const WEAK_MASK: u8 = WEAK_KEYS | WEAK_VALUES;
 /// (the standard Lua OOP pattern `Class.__index = Class`). Cleared on any
 /// string-key mutation or weak pruning of this table.
 const INDEX_IS_SELF: u8 = 1 << 2;
+/// Bit 3 of `weak_mode`: caches that this table has neither a `__gc` nor a
+/// `__mode` entry. Cleared on any string-key mutation or weak pruning.
+const NO_GC_OR_MODE: u8 = 1 << 3;
+const MT_CACHE_MASK: u8 = INDEX_IS_SELF | NO_GC_OR_MODE;
 
 // ── TableFlags ─────────────────────────────────────────────────────────────────
 
@@ -454,17 +458,20 @@ fn frexp(x: f64) -> (f64, i32) {
 
 // ── TableInner ─────────────────────────────────────────────────────────────────
 
-const NODE_POOL_MAX_LSIZE: usize = 5; // power-of-two lengths 1, 2, 4, 8, 16, 32
+const NODE_POOL_MAX_LSIZE: usize = 7; // power-of-two lengths 1, 2, 4, 8, 16, 32, 64, 128
 const NODE_POOL_CAPS: [usize; NODE_POOL_MAX_LSIZE + 1] =
-    [131072, 131072, 131072, 32768, 8192, 4096];
+    [32768, 32768, 32768, 8192, 4096, 2048, 1024, 512];
 const ARRAY_POOL_MAX_LEN: usize = 16; // exact lengths 1..=16
-const ARRAY_POOL_CAP_SMALL: usize = 32768; // lengths 1..=8
-const ARRAY_POOL_CAP_MED: usize = 8192; // lengths 9..=16
+const ARRAY_POOL_CAP_SMALL: usize = 16384; // lengths 1..=8
+const ARRAY_POOL_CAP_MED: usize = 4096; // lengths 9..=16
+const ARRAY_POW2_BUCKETS: usize = 4; // power-of-two lengths 32, 64, 128, 256
+const ARRAY_POW2_CAPS: [usize; ARRAY_POW2_BUCKETS] = [2048, 1024, 512, 256];
 
 thread_local! {
     static SMALL_NODE_POOL: RefCell<[Vec<Box<[TableNode]>>; NODE_POOL_MAX_LSIZE + 1]> = const {
         RefCell::new([
-            Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
         ])
     };
     static SMALL_ARRAY_POOL: RefCell<[Vec<Box<[LuaValue]>>; ARRAY_POOL_MAX_LEN]> = const {
@@ -472,6 +479,11 @@ thread_local! {
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+            Vec::new(), Vec::new(), Vec::new(), Vec::new(),
+        ])
+    };
+    static POW2_ARRAY_POOL: RefCell<[Vec<Box<[LuaValue]>>; ARRAY_POW2_BUCKETS]> = const {
+        RefCell::new([
             Vec::new(), Vec::new(), Vec::new(), Vec::new(),
         ])
     };
@@ -487,6 +499,13 @@ pub fn clear_thread_local_pools() {
         }
     });
     SMALL_ARRAY_POOL.with(|pool| {
+        if let Ok(mut buckets) = pool.try_borrow_mut() {
+            for bucket in buckets.iter_mut() {
+                *bucket = Vec::new();
+            }
+        }
+    });
+    POW2_ARRAY_POOL.with(|pool| {
         if let Ok(mut buckets) = pool.try_borrow_mut() {
             for bucket in buckets.iter_mut() {
                 *bucket = Vec::new();
@@ -522,6 +541,17 @@ fn recycle_node_slice(buf: Box<[TableNode]>, lsize: u8) {
     }
 }
 
+#[inline(always)]
+fn pow2_array_bucket(len: usize) -> Option<usize> {
+    match len {
+        32 => Some(0),
+        64 => Some(1),
+        128 => Some(2),
+        256 => Some(3),
+        _ => None,
+    }
+}
+
 #[inline]
 fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
     if len == 0 {
@@ -529,6 +559,11 @@ fn alloc_array_slice(len: usize) -> Box<[LuaValue]> {
     }
     if len <= ARRAY_POOL_MAX_LEN {
         if let Some(mut buf) = SMALL_ARRAY_POOL.with(|pool| pool.borrow_mut()[len - 1].pop()) {
+            buf.fill(LuaValue::Nil);
+            return buf;
+        }
+    } else if let Some(b) = pow2_array_bucket(len) {
+        if let Some(mut buf) = POW2_ARRAY_POOL.with(|pool| pool.borrow_mut()[b].pop()) {
             buf.fill(LuaValue::Nil);
             return buf;
         }
@@ -549,6 +584,14 @@ fn recycle_array_slice(buf: Box<[LuaValue]>) {
                 ARRAY_POOL_CAP_MED
             };
             if bucket.len() < cap {
+                bucket.push(buf);
+            }
+        });
+    } else if let Some(b) = pow2_array_bucket(len) {
+        let _ = POW2_ARRAY_POOL.try_with(|pool| {
+            let mut pools = pool.borrow_mut();
+            let bucket = &mut pools[b];
+            if bucket.len() < ARRAY_POW2_CAPS[b] {
                 bucket.push(buf);
             }
         });
@@ -2528,8 +2571,8 @@ impl LuaTable {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
-            inner.weak_mode &= !INDEX_IS_SELF;
+        if (inner.weak_mode & MT_CACHE_MASK) != 0 {
+            inner.weak_mode &= !MT_CACHE_MASK;
         }
         let no_mt = inner.metatable.is_none();
         inner.try_set_short_str_fast(k, v, || no_mt && is_young_white())
@@ -2547,10 +2590,44 @@ impl LuaTable {
             return false;
         }
         let mut inner = self.inner.borrow_mut();
-        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
-            inner.weak_mode &= !INDEX_IS_SELF;
+        if (inner.weak_mode & MT_CACHE_MASK) != 0 {
+            inner.weak_mode &= !MT_CACHE_MASK;
         }
         inner.try_update_nonnil_short_str(k, v)
+    }
+
+    /// Add `imm` in place to an existing integer short-string slot in one
+    /// borrow and one hash lookup, returning the new integer on hit.
+    #[inline(always)]
+    pub fn try_add_int_short_str(&self, k: &GcRef<LuaString>, imm: i64) -> Option<i64> {
+        if !k.is_short() {
+            return None;
+        }
+        let mut inner = self.inner.borrow_mut();
+        let nodes = &mut *inner.node;
+        let len = nodes.len();
+        if len == 0 {
+            return None;
+        }
+        let mut n = (k.hash() as usize) & (len - 1);
+        loop {
+            let node = &mut nodes[n];
+            if let Some(ks) = node.key_short_str() {
+                if GcRef::ptr_eq(&ks, k) || lua_string_bytes_eq_cold(&ks, k) {
+                    if let LuaValue::Int(iv) = node.value {
+                        let next = iv.wrapping_add(imm);
+                        node.value = LuaValue::Int(next);
+                        return Some(next);
+                    }
+                    return None;
+                }
+            }
+            let nx = node.next;
+            if nx == 0 {
+                return None;
+            }
+            n = (n as isize + nx as isize) as usize;
+        }
     }
 
     /// Overwrite an existing non-nil integer slot in one borrow so tables
@@ -2761,6 +2838,27 @@ impl LuaTable {
         self.inner.borrow().metatable.is_some()
     }
 
+    /// True when this table has neither `__gc` nor `__mode` entries, caching
+    /// the negative result in `weak_mode` until the next string-key mutation.
+    #[inline(always)]
+    pub fn has_no_gc_or_mode_cached(
+        &self,
+        gc_name: &GcRef<LuaString>,
+        mode_name: &GcRef<LuaString>,
+    ) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        if (inner.weak_mode & NO_GC_OR_MODE) != 0 {
+            return true;
+        }
+        if matches!(inner.get_str_value(gc_name), LuaValue::Nil)
+            && matches!(inner.get_str_value(mode_name), LuaValue::Nil)
+        {
+            inner.weak_mode |= NO_GC_OR_MODE;
+            return true;
+        }
+        false
+    }
+
     /// True when this table has a single hash node whose key is `key` (the
     /// `{__index = Class}` metatable shape). Allows callers to skip `__mode`
     /// and `__gc` probes and hash lookups.
@@ -2801,7 +2899,7 @@ impl LuaTable {
     pub fn set_metatable(&self, mt: Option<GcRef<LuaTable>>) {
         let mode = mt.as_ref().map(|t| extract_weak_mode(t)).unwrap_or(0);
         let mut inner = self.inner.borrow_mut();
-        let kept = inner.weak_mode & INDEX_IS_SELF;
+        let kept = inner.weak_mode & MT_CACHE_MASK;
         inner.weak_mode = kept | mode;
         inner.metatable = mt;
     }
@@ -2810,7 +2908,7 @@ impl LuaTable {
     #[inline(always)]
     pub fn set_metatable_known_strong(&self, mt: Option<GcRef<LuaTable>>) {
         let mut inner = self.inner.borrow_mut();
-        inner.weak_mode &= INDEX_IS_SELF;
+        inner.weak_mode &= MT_CACHE_MASK;
         inner.metatable = mt;
     }
 
@@ -2833,8 +2931,8 @@ impl LuaTable {
     #[inline(always)]
     fn clear_index_self(&self) {
         let mut inner = self.inner.borrow_mut();
-        if (inner.weak_mode & INDEX_IS_SELF) != 0 {
-            inner.weak_mode &= !INDEX_IS_SELF;
+        if (inner.weak_mode & MT_CACHE_MASK) != 0 {
+            inner.weak_mode &= !MT_CACHE_MASK;
         }
     }
 
